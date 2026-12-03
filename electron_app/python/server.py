@@ -1256,6 +1256,12 @@ def validate_netcdf_config(dep):
     return jsonify({'ok': len(issues) == 0, 'issues': issues})
 
 
+def _reject_json_constant(name):
+    """json.loads parse_constant hook: refuse NaN / Infinity / -Infinity."""
+    raise ValueError(f'Contains {name}, which is not valid JSON (the app cannot '
+                     f'display it). Python tools still read it; edit as raw text.')
+
+
 @app.route('/api/deployment/<dep>/metadata')
 def metadata(dep):
     glider     = dep.split('-')[0]
@@ -1267,7 +1273,11 @@ def metadata(dep):
         try:
             with open(f, encoding='utf-8-sig') as fp:
                 raw = fp.read()
-            files[rel] = json.loads(raw)
+            # Strict parse: Python's json accepts bare NaN/Infinity, but jsonify
+            # would then emit them and the browser's strict JSON parser rejects
+            # the WHOLE response ("Could not load metadata."). Route such files
+            # to `errors` (raw text, editable) instead. File on disk is untouched.
+            files[rel] = json.loads(raw, parse_constant=_reject_json_constant)
         except Exception as exc:
             # Keep the raw text so the frontend can offer in-place repair
             # instead of silently treating this file as absent/empty.
