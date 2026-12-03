@@ -350,6 +350,54 @@ def dep_state(dep):
     return jsonify({'state': state, 'nc_count': nc_count, 'nc_dir': nc_dir})
 
 
+_INSTRUMENT_SUBDIRS = ('science_profile', 'science_trajectory', 'trajectory_flight')
+
+
+def _dep_instruments(config_base):
+    """
+    Union of instruments across a deployment's instruments.json files (read-only).
+    Each item: {var, label, model, serial, subdirs: [subdirs that list it],
+    of: [subdirs that HAVE an instruments.json]} -- so the dashboard can flag an
+    instrument listed in only some sections (profile vs trajectory mismatch).
+    Unreadable/missing files are skipped, never raised.
+    """
+    found   = {}    # var -> item
+    present = []    # subdirs with a readable instruments.json
+    for sub in _INSTRUMENT_SUBDIRS:
+        path = os.path.join(config_base, sub, 'instruments.json')
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding='utf-8-sig') as f:
+                items = json.load(f)
+        except Exception:
+            continue
+        if isinstance(items, dict):
+            items = list(items.values())
+        if not isinstance(items, list):
+            continue
+        present.append(sub)
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            var   = str(it.get('nc_var_name') or '').strip()
+            if not var:
+                continue
+            attrs = it.get('attrs') if isinstance(it.get('attrs'), dict) else {}
+            entry = found.setdefault(var, {
+                'var':    var,
+                'label':  str(attrs.get('long_name') or var.replace('instrument_', '')),
+                'model':  str(attrs.get('model') or ''),
+                'serial': str(attrs.get('serial_number') or ''),
+                'subdirs': [],
+            })
+            entry['subdirs'].append(sub)
+    out = sorted(found.values(), key=lambda e: e['label'].lower())
+    for e in out:
+        e['of'] = present
+    return out
+
+
 @app.route('/api/deployments/health')
 def deployments_health():
     """Return lightweight health indicators for every deployment (one call for the dashboard)."""
@@ -382,6 +430,7 @@ def deployments_health():
                 pass
 
         result[dep] = {
+            'instruments':       _dep_instruments(config_base),
             'raw_files':         raw_count,
             'dat_merged':        dat_merged,
             'dat_flight':        dat_flight,

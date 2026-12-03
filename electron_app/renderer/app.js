@@ -533,6 +533,7 @@ async function renderDashboard () {
               onclick: () => showDeleteDepModal(dep) }, 'Delete'))),
         allNotRun ? checklist : badges,
         healthRow,
+        _depInstrumentsRow(health.instruments),
         infoText)
     })
 
@@ -567,6 +568,26 @@ function _depHealthRow (dep, h_) {
     dot(h_.sensor_defs_valid,     'Sensor defs'),
     dot(h_.nc_profile > 0,        `NC (${h_.nc_profile ?? 0})`),
   )
+}
+
+// Instruments listed in the deployment's instruments.json file(s). An instrument
+// missing from some sections (e.g. in science_profile but not science_trajectory)
+// is shown in warning colour with the sections that do list it.
+function _depInstrumentsRow (instruments) {
+  if (!Array.isArray(instruments)) return null   // older server / health call failed
+  const SUB_SHORT = { science_profile: 'profile', science_trajectory: 'trajectory', trajectory_flight: 'flight' }
+  const chips = instruments.map(inst => {
+    const partial = (inst.of || []).length > 1 && inst.subdirs.length < inst.of.length
+    const where   = partial ? ` (${inst.subdirs.map(s => SUB_SHORT[s] || s).join(', ')} only)` : ''
+    const tip     = [inst.model, inst.serial ? `S/N ${inst.serial}` : '',
+                     partial ? `Only in: ${inst.subdirs.join(', ')} — missing from the other instruments.json` : '']
+                    .filter(Boolean).join('\n')
+    return h('span', { class: `instrument-chip${partial ? ' instrument-chip--partial' : ''}`, title: tip },
+      inst.label + where)
+  })
+  return h('div', { class: 'dep-instruments-row' },
+    h('span', { class: 'dep-instruments-label' }, 'Instruments:'),
+    ...(chips.length ? chips : [h('span', { class: 'dep-instruments-none' }, 'no instruments.json')]))
 }
 
 function _depChecklist (dep, h_) {

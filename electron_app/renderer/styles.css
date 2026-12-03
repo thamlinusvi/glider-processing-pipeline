@@ -233,6 +233,27 @@ body {
 .health-dot--ok   { background: #0d2e1a; color: #4caf7d; border: 1px solid #1e5c36; }
 .health-dot--warn { background: #2a1a00; color: #a07020; border: 1px solid #5a3a00; }
 
+/* ── Deployment instruments row ─────────────────────────────────────────────── */
+.dep-instruments-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-top: 8px;
+}
+.dep-instruments-label { font-size: 11px; color: #5a6a7a; }
+.dep-instruments-none  { font-size: 11px; color: #a07020; font-style: italic; }
+.instrument-chip {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 10px;
+  background: #101e2e;
+  color: #8fb4d8;
+  border: 1px solid #1e3a5a;
+  cursor: default;
+}
+.instrument-chip--partial { background: #2a1a00; color: #a07020; border-color: #5a3a00; }
+
 /* ── New deployment checklist ───────────────────────────────────────────────── */
 .dep-checklist {
   margin-top: 10px;
