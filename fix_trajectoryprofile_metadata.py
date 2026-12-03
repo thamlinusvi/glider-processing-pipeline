@@ -28,6 +28,40 @@ if _ENGINE is None:
 # None → xarray picks its own default (last resort)
 
 
+def _unsurrogate(s):
+    """
+    Undo h5netcdf's surrogateescape decoding of a string attribute.
+
+    gncutils (real netCDF4, in Docker) stores text attributes as ASCII-charset HDF5
+    strings that actually hold UTF-8 bytes. The h5netcdf fallback decodes those as
+    ASCII with surrogateescape, so e.g. an en dash (e2 80 93) arrives as three lone
+    surrogates and to_netcdf() then fails with "surrogates not allowed". Recover the
+    original bytes and decode them properly. Strings without surrogates are returned
+    unchanged (same object), so nothing changes for ASCII text or under netCDF4.
+    """
+    if not any('\ud800' <= c <= '\udfff' for c in s):
+        return s
+    raw = s.encode('utf-8', 'surrogateescape')
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return raw.decode('latin-1')    # not UTF-8 after all: keep every byte as a char
+
+
+def _repair_string_attrs(ds):
+    """Fix surrogate-escaped string attributes on the dataset and every variable.
+    Returns the list of repaired attribute names (for logging)."""
+    repaired = []
+    for owner, label in [(ds, '')] + [(ds[v], f'{v}:') for v in ds.variables]:
+        for k, v in list(owner.attrs.items()):
+            if isinstance(v, str):
+                fixed = _unsurrogate(v)
+                if fixed is not v:
+                    owner.attrs[k] = fixed
+                    repaired.append(label + k)
+    return repaired
+
+
 def fix_trajectoryprofile_metadata_ignore_encoding(directory):
     # Remove any stale .tmp files left by a previous crashed run
     for f in os.listdir(directory):
@@ -101,6 +135,9 @@ def fix_trajectoryprofile_metadata_ignore_encoding(directory):
                 try:
                     ds.load()   # pull all data into memory
                     ds.close()  # release HDF5 file handle before writing
+                    repaired = _repair_string_attrs(ds)
+                    if repaired:
+                        print(f"  🔤 Restored non-ASCII text in: {', '.join(repaired)}")
                     write_kwargs = dict(mode="w")
                     if _ENGINE:
                         write_kwargs['engine'] = _ENGINE
