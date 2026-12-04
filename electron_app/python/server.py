@@ -429,8 +429,14 @@ def deployments_health():
             except Exception:
                 pass
 
+        instruments = _dep_instruments(config_base)
+        try:
+            adcp = _adcp_dep_summary(dep, instruments)
+        except Exception:
+            adcp = None
         result[dep] = {
-            'instruments':       _dep_instruments(config_base),
+            'instruments':       instruments,
+            'adcp':              adcp,
             'raw_files':         raw_count,
             'dat_merged':        dat_merged,
             'dat_flight':        dat_flight,
@@ -4938,6 +4944,177 @@ def _adcp_input_dir(dep, is_test):
     return os.path.join(BASE_DIR, 'ad2cp', dep)
 
 
+# ── AD2CP ↔ glider deployment link ────────────────────────────────────────────
+# AD2CP data is tied to a deployment by folder name (ad2cp/<dep>/). These helpers
+# (1) check an AD2CP file's ping times fall inside that deployment's glider time
+# range and (2) stamp deployment provenance into AD2CP output NetCDFs.
+# The AD2CP may be switched off for parts of a mission, so only pings OUTSIDE the
+# glider range are flagged; partial coverage of the mission is normal.
+_ADCP_CHECK_MARGIN_S = 6 * 3600   # slack around the glider range (last profile's length, clocks)
+_adcp_times_cache    = {}         # path -> (mtime, sorted ping times in unix s)
+
+
+def _glider_time_range(dep):
+    """(start, end) unix seconds from the deployment's profile NC file names
+    (<glider>_<YYYYMMDDTHHMMSS>Z_*.nc), or None if Stage 3 output isn't there."""
+    d = os.path.join(BASE_DIR, 'gncutils_slocum_nc_output', dep, 'profile')
+    if not os.path.isdir(d):
+        return None
+    ts = []
+    for f in os.listdir(d):
+        m = re.search(r'_(\d{8}T\d{6})Z', f)
+        if m and f.endswith('.nc'):
+            ts.append(datetime.datetime.strptime(m.group(1), '%Y%m%dT%H%M%S')
+                      .replace(tzinfo=datetime.timezone.utc).timestamp())
+    return (min(ts), max(ts)) if ts else None
+
+
+def _adcp_ping_times(path):
+    """Sorted AD2CP ping times (unix s), cached until the file changes."""
+    import numpy as np
+    import h5py
+    mtime = os.path.getmtime(path)
+    hit = _adcp_times_cache.get(path)
+    if hit and hit[0] == mtime:
+        return hit[1]
+    with _nc_lock:
+        with h5py.File(path, 'r') as hf:
+            for grp in ('Data/Average/time', 'Data/Burst/time'):
+                if grp in hf:
+                    t = np.asarray(hf[grp][:], dtype='float64')
+                    break
+            else:
+                raise RuntimeError('no Data/Average/time or Data/Burst/time in file')
+    t = np.sort(t[np.isfinite(t)])
+    _adcp_times_cache[path] = (mtime, t)
+    return t
+
+
+def _adcp_check(dep, fname):
+    """Does this AD2CP file's data fall inside the deployment's glider time range?
+    Returns {status: ok|warn|unknown, message, ...times}. Never raises."""
+    import numpy as np
+    def iso(s):
+        return datetime.datetime.fromtimestamp(s, datetime.timezone.utc).strftime('%Y-%m-%d %H:%M')
+    out = {'file': fname, 'status': 'unknown'}
+    path = os.path.join(_adcp_input_dir(dep, False), fname)
+    if not fname or not _is_within(path, BASE_DIR) or not os.path.isfile(path):
+        out['message'] = 'AD2CP file not found.'
+        return out
+    try:
+        t = _adcp_ping_times(path)
+    except Exception as e:
+        out['message'] = f'Could not read AD2CP ping times: {e}'
+        return out
+    if not len(t):
+        out['message'] = 'AD2CP file has no ping times.'
+        return out
+    out.update(pings=int(len(t)), adcp_start=iso(t[0]), adcp_end=iso(t[-1]))
+    rng = _glider_time_range(dep)
+    if not rng:
+        out['message'] = ('Glider time range not known yet — run Stage 3 (profile NC) to '
+                          'check this AD2CP file against the deployment.')
+        return out
+    g0, g1 = rng
+    out.update(glider_start=iso(g0), glider_end=iso(g1))
+    lo = np.searchsorted(t, g0 - _ADCP_CHECK_MARGIN_S, 'left')
+    hi = np.searchsorted(t, g1 + _ADCP_CHECK_MARGIN_S, 'right')
+    inside = int(hi - lo)
+    out['inside_pct'] = round(100.0 * inside / len(t), 1)
+    span = f'AD2CP {out["adcp_start"]} → {out["adcp_end"]}; glider {out["glider_start"]} → {out["glider_end"]} UTC'
+    if inside == 0:
+        out['status']  = 'warn'
+        out['message'] = f'No AD2CP data falls within this glider deployment ({span}). This file probably belongs to a different deployment.'
+    elif inside < len(t):
+        before, after = int(lo), int(len(t) - hi)
+        parts = ([f'{before:,} before launch'] if before else []) + ([f'{after:,} after the last profile'] if after else [])
+        out['status']  = 'warn'
+        out['message'] = (f'{100 - out["inside_pct"]:.1f}% of AD2CP pings fall outside the glider deployment '
+                          f'({", ".join(parts)}; {span}). Could be deck tests, or the wrong file.')
+    else:
+        out['status']  = 'ok'
+        out['message'] = f'All AD2CP data falls within the glider deployment ({span}).'
+    return out
+
+
+def _adcp_stamp_outputs(dep, stage, base_dir, run_dir, adcp_fn, log):
+    """Add deployment provenance as global attributes to a stage's AD2CP output
+    NetCDFs. Attribute-only edit with h5py (no rewrite — shear_processed.nc can be
+    several GB). Non-HDF5 files are skipped. Failures are logged, never raised."""
+    import h5py
+    files = [f for f in _ADCP_OUTPUTS.get(stage, []) if f.endswith('.nc')]
+    if not files:
+        return
+    glider = dep.split('-')[0]
+    attrs = {
+        'deployment':         dep,
+        'glider':             glider,
+        'source_glider_data': f'gncutils_slocum_nc_output/{dep}/profile',
+        'date_stamped':       datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+    }
+    if adcp_fn:
+        attrs['source_ad2cp_file'] = adcp_fn
+    if stage in _ADCP_OPTION_STAGES:
+        attrs['processing_run'] = os.path.basename(os.path.normpath(run_dir))
+    inst_path = os.path.join(REPO_DIR, 'glider_config_files_json', glider, dep,
+                             'science_profile', 'instruments.json')
+    try:
+        with open(inst_path, encoding='utf-8-sig') as f:
+            for it in json.load(f):
+                if isinstance(it, dict) and it.get('nc_var_name') == 'instrument_adcp':
+                    a = it.get('attrs') or {}
+                    for src, dst in (('serial_number', 'ad2cp_serial_number'),
+                                     ('long_name', 'ad2cp_long_name'),
+                                     ('calibration_date', 'ad2cp_calibration_date')):
+                        if a.get(src):
+                            attrs[dst] = str(a[src])
+    except Exception:
+        pass   # no instruments.json / no AD2CP entry: stamp without instrument info
+    for fname in files:
+        path = os.path.join(base_dir, fname) if stage in _ADCP_SHARED_STAGES else _rf(run_dir, fname)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with _nc_lock:
+                if not h5py.is_hdf5(path):
+                    log(f'Provenance: skipped {os.path.basename(path)} (not NetCDF-4/HDF5)')
+                    continue
+                with h5py.File(path, 'r+') as hf:
+                    for k, v in attrs.items():
+                        hf.attrs[k] = v
+            log(f'Provenance: tagged {os.path.basename(path)} with deployment {dep}')
+        except Exception as e:
+            log(f'Provenance: could not tag {os.path.basename(path)}: {e}')
+
+
+def _adcp_dep_summary(dep, instruments):
+    """Dashboard summary of a deployment's AD2CP data (cheap except the cached check)."""
+    in_dir  = _adcp_input_dir(dep, False)
+    files   = sorted(f for f in os.listdir(in_dir) if f.lower().endswith('.nc')) if os.path.isdir(in_dir) else []
+    listed  = any(i.get('var') == 'instrument_adcp' for i in instruments)
+    if not files and not listed:
+        return None
+    base    = _adcp_base_dir(dep, False)
+    shared  = sum(all(os.path.isfile(os.path.join(base, f)) for f in _ADCP_OUTPUTS[s])
+                  for s in _ADCP_SHARED_STAGES)
+    runs_done = 0
+    if os.path.isdir(base):
+        for entry in os.listdir(base):
+            sub = os.path.join(base, entry)
+            if os.path.isdir(sub) and all(os.path.isfile(_rf(sub, f))
+                                          for s in ('process_shear', 'compute_currents', 'bias_correction')
+                                          for f in _ADCP_OUTPUTS[s]):
+                runs_done += 1
+    return {
+        'files':        files,
+        'listed':       listed,
+        'shared_done':  shared,
+        'shared_total': len(_ADCP_SHARED_STAGES),
+        'runs_done':    runs_done,
+        'checks':       [_adcp_check(dep, f) for f in files],
+    }
+
+
 def _adcp_sse_run(key, fn, dep=None, adcp_stage=None, result=None):
     """Run fn(log_callback) in a thread; yield SSE events from its log output.
     Optional `result` dict is merged into the done event so callers can pass
@@ -6569,6 +6746,16 @@ def adcp_files():
     return jsonify({'files': files})
 
 
+@app.route('/api/adcp/check')
+def adcp_check():
+    """Does an AD2CP file's data fall within its deployment's glider time range?"""
+    dep  = request.args.get('dep', '')
+    fname = request.args.get('file', '')
+    if not dep or not fname:
+        return jsonify({'error': 'dep and file required'}), 400
+    return jsonify(_adcp_check(dep, fname))
+
+
 @app.route('/api/adcp/tests', methods=['GET'])
 def adcp_list_tests():
     d = os.path.join(BASE_DIR, 'ad2cp', 'tests')
@@ -6817,6 +7004,9 @@ def adcp_run_stage(stage):
         elif stage == 'process_shear':
             if is_test:
                 _adcp_gen_dummy_glider_nc(base_dir, adcp_path, log)
+            else:
+                chk = _adcp_check(dep, adcp_fn)
+                log(f'Deployment check: {"⚠ " if chk["status"] == "warn" else ""}{chk.get("message", "")}')
             _adcp_process_shear(base_dir, run_dir, adcp_path, opts, log)
         elif stage == 'compute_currents':
             actual_yaxis = _adcp_compute_currents(base_dir, run_dir, opts, log)
@@ -6832,6 +7022,8 @@ def adcp_run_stage(stage):
             _adcp_tidal_filter(run_dir, opts, log)
         elif stage == 'diagnostics':
             _adcp_diagnostics(base_dir, run_dir, opts, log)
+        if not is_test:
+            _adcp_stamp_outputs(dep, stage, base_dir, run_dir, adcp_fn, log)
 
     return Response(
         _adcp_sse_run(key, fn, dep=dep, adcp_stage=stage, result=run_result),

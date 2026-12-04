@@ -253,6 +253,21 @@ body {
   cursor: default;
 }
 .instrument-chip--partial { background: #2a1a00; color: #a07020; border-color: #5a3a00; }
+.dep-adcp-progress { font-size: 11px; color: #5a6a7a; }
+.dep-adcp-open     { margin-left: auto; padding: 2px 10px; font-size: 11px; }
+
+/* AD2CP tab: does the selected file fall inside the glider deployment's time range */
+.adcp-dep-check {
+  font-size: 12px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  margin: 10px 0 4px;
+  line-height: 1.45;
+  border: 1px solid;
+}
+.adcp-dep-check--ok      { background: #e9f7ef; color: #1e7e46; border-color: #a9dfbf; }
+.adcp-dep-check--warn    { background: #fff4e0; color: #8a5a00; border-color: #f0c674; }
+.adcp-dep-check--unknown { background: #f2f5f8; color: #5a7a9a; border-color: #d5dde5; }
 
 /* ── New deployment checklist ───────────────────────────────────────────────── */
 .dep-checklist {

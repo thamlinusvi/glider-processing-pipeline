@@ -534,6 +534,7 @@ async function renderDashboard () {
         allNotRun ? checklist : badges,
         healthRow,
         _depInstrumentsRow(health.instruments),
+        _depAdcpRow(dep, health.adcp),
         infoText)
     })
 
@@ -588,6 +589,31 @@ function _depInstrumentsRow (instruments) {
   return h('div', { class: 'dep-instruments-row' },
     h('span', { class: 'dep-instruments-label' }, 'Instruments:'),
     ...(chips.length ? chips : [h('span', { class: 'dep-instruments-none' }, 'no instruments.json')]))
+}
+
+// AD2CP data for this deployment (ad2cp/<dep>/): file(s), processing progress, and
+// whether each file's pings fall inside the glider deployment's time range.
+// Shown when there is AD2CP data or instruments.json lists an AD2CP.
+function _depAdcpRow (dep, a) {
+  if (!a) return null
+  const parts = [h('span', { class: 'dep-instruments-label' }, 'AD2CP:')]
+  if (!a.files.length) {
+    parts.push(h('span', { class: 'instrument-chip instrument-chip--partial',
+      title: 'instruments.json lists an AD2CP, but ad2cp/' + dep + '/ has no data file' },
+      'listed in instruments.json — no data file'))
+  } else {
+    a.files.forEach((f, i) => {
+      const chk  = (a.checks || [])[i] || {}
+      const warn = chk.status === 'warn'
+      parts.push(h('span', { class: `instrument-chip${warn ? ' instrument-chip--partial' : ''}`,
+        title: chk.message || '' }, (warn ? '⚠ ' : '') + f))
+    })
+    parts.push(h('span', { class: 'dep-adcp-progress' },
+      `shared ${a.shared_done}/${a.shared_total} · ${a.runs_done} run${a.runs_done === 1 ? '' : 's'} processed`))
+  }
+  parts.push(h('button', { class: 'btn-secondary btn-sm dep-adcp-open',
+    onclick: () => openDeploymentPage(dep, 'adcp') }, 'Open AD2CP →'))
+  return h('div', { class: 'dep-instruments-row' }, ...parts)
 }
 
 function _depChecklist (dep, h_) {
@@ -682,10 +708,14 @@ function showDeleteDepModal (dep) {
 }
 
 function openDeployment (dep) {
+  openDeploymentPage(dep, 'pipeline')
+}
+
+function openDeploymentPage (dep, page) {
   document.getElementById('dep-select').value = dep
   state.deployment = dep
   localStorage.setItem('lastDeployment', dep)
-  navigate('pipeline')
+  navigate(page)
 }
 
 /* ── Pipeline page ───────────────────────────────────────────────────────────*/
@@ -5933,6 +5963,18 @@ async function renderAdcp () {
 
     async function renderBelow (dep) {
       belowArea.innerHTML = ''
+
+      // Deployment check: does this file's data fall inside the glider deployment?
+      if (!isTest && selectedFile) {
+        const chkEl = h('div', { class: 'adcp-dep-check adcp-dep-check--unknown' }, 'Checking file against deployment…')
+        belowArea.appendChild(chkEl)
+        apiFetch(`/api/adcp/check?dep=${encodeURIComponent(dep)}&file=${encodeURIComponent(selectedFile)}`)
+          .then(c => {
+            chkEl.className = `adcp-dep-check adcp-dep-check--${c.status || 'unknown'}`
+            chkEl.textContent = (c.status === 'ok' ? '✓ ' : c.status === 'warn' ? '⚠ ' : '') + (c.message || '')
+          })
+          .catch(e => { chkEl.textContent = 'Deployment check failed: ' + e.message })
+      }
 
       // Options
       const optsSec = h('div', { class: 'adcp-section' })
