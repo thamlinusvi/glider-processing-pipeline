@@ -1753,7 +1753,46 @@ def erddap_fetch():
     for erddap_key, our_key in field_map.items():
         if erddap_key in nc_global and nc_global[erddap_key].strip():
             result[our_key] = nc_global[erddap_key]
+    result['instruments'] = _erddap_instruments(rows)
     return jsonify(result)
+
+
+# ERDDAP data type -> instruments.json "type" (numpy-style codes gncutils expects)
+_ERDDAP_NC_TYPES = {'byte': 'i1', 'ubyte': 'u1', 'short': 'i2', 'ushort': 'u2',
+                    'int': 'i4', 'uint': 'u4', 'long': 'i8', 'ulong': 'u8',
+                    'float': 'f4', 'double': 'f8', 'char': 'S1'}
+# Attributes ERDDAP adds for display, or that gncutils sets itself — never copied
+_ERDDAP_SKIP_ATTRS = {'_FillValue', 'missing_value', 'actual_range', '_ChunkSizes',
+                      'colorBarMinimum', 'colorBarMaximum', 'colorBarScale',
+                      'colorBarPalette', 'colorBarContinuous', 'colorBarNSections'}
+
+
+def _erddap_attr_value(dtype, value):
+    """ERDDAP's info JSON gives every value as text; turn numeric ones back into numbers."""
+    if dtype in ('String', 'char') or value is None:
+        return value
+    conv = float if dtype in ('float', 'double') else int
+    try:
+        parts = [conv(p) for p in str(value).split(',')]
+    except ValueError:
+        return value
+    return parts[0] if len(parts) == 1 else parts
+
+
+def _erddap_instruments(rows):
+    """Build instruments.json entries ({nc_var_name, type, attrs}) from the
+    instrument_* variables in an ERDDAP /info/<id>/index.json table."""
+    out = {}
+    for row in rows:
+        if len(row) < 5 or not str(row[1]).startswith('instrument_'):
+            continue
+        kind, var, attr, dtype, value = row[:5]
+        entry = out.setdefault(var, {'nc_var_name': var, 'type': 'i4', 'attrs': {}})
+        if kind == 'variable':
+            entry['type'] = _ERDDAP_NC_TYPES.get(dtype, 'i4')
+        elif kind == 'attribute' and attr not in _ERDDAP_SKIP_ATTRS:
+            entry['attrs'][attr] = _erddap_attr_value(dtype, value)
+    return list(out.values())
 
 
 @app.route('/api/deployment/<dep>/metadata/generate', methods=['POST'])
@@ -1769,18 +1808,31 @@ def generate_metadata_files(dep):
         'summary', 'comment', 'project', 'program',
         'acknowledgment', 'contributor_name', 'contributor_role', 'sea_name',
     ]}
+    # copy_from: deployment whose sensor_defs/instruments files are copied. Empty
+    # ("— none —") means copy nothing. The GA/deployment.json *base* still falls back
+    # to the previous deployment so those two files are built the same way as before.
     copy_from    = data.get('copy_from', '').strip()
     subdirs_req  = data.get('subdirs', [])   # list of subdir names; empty = all three
-    if not copy_from:
-        copy_from = _find_prev_deployment(glider, dep)
+    base_from    = copy_from or _find_prev_deployment(glider, dep)
+
+    # instruments: optional list of {nc_var_name, type, attrs} (from ERDDAP). When
+    # given, instruments.json is written from it instead of copied from copy_from.
+    instruments = data.get('instruments')
+    if instruments is not None:
+        if not isinstance(instruments, list) or not instruments or not all(
+                isinstance(i, dict) and str(i.get('nc_var_name', '')).startswith('instrument_')
+                and isinstance(i.get('type'), str) and isinstance(i.get('attrs'), dict)
+                for i in instruments):
+            return jsonify({'error': 'instruments must be a non-empty list of '
+                                     '{nc_var_name: "instrument_*", type, attrs}'}), 400
 
     # Load base global_attributes + deployment from previous dep or raw_json
     raw_dir = os.path.join(REPO_DIR, 'glider_config_files_json', 'raw_json')
     base_ga  = None
     base_dep = None
-    if copy_from:
+    if base_from:
         src_prof = os.path.join(REPO_DIR, 'glider_config_files_json',
-                                copy_from.split('-')[0], copy_from, 'science_profile')
+                                base_from.split('-')[0], base_from, 'science_profile')
         for fname, target in [('global_attributes.json', 'ga'), ('deployment.json', 'dep')]:
             fpath = os.path.join(src_prof, fname)
             if os.path.isfile(fpath):
@@ -1860,6 +1912,10 @@ def generate_metadata_files(dep):
         if user_fields.get(k):
             ga_sub[k] = user_fields[k]
     deployment['global_attributes'] = ga_sub
+    # Keep the platform variable's "instruments" list in step with instruments.json
+    if instruments is not None and isinstance(deployment.get('platform'), dict):
+        deployment['platform'] = dict(deployment['platform'],
+                                      instruments=','.join(i['nc_var_name'] for i in instruments))
 
     config_dir = os.path.join(REPO_DIR, 'glider_config_files_json', glider, dep)
     # (subdir, cdm_data_type override or None to keep base value)
@@ -1896,25 +1952,45 @@ def generate_metadata_files(dep):
             except OSError as e:
                 errors.append(str(e))
 
-    # Copy instruments.json and sensor_defs files from copy_from
+    # Copy sensor_defs (and instruments.json unless given above) from copy_from —
+    # only into the folders that were selected.
+    warnings   = []
+    skip_names = {'global_attributes.json', 'deployment.json'}
+    if instruments is not None:
+        skip_names.add('instruments.json')
     if copy_from:
-        src_root  = os.path.join(REPO_DIR, 'glider_config_files_json',
-                                 copy_from.split('-')[0], copy_from)
-        skip_names = {'global_attributes.json', 'deployment.json'}
-        if os.path.isdir(src_root):
-            for f in glob.glob(os.path.join(src_root, '**', '*.json'), recursive=True):
-                if os.path.basename(f) in skip_names:
-                    continue
-                rel = os.path.relpath(f, src_root)
-                dst = os.path.join(config_dir, rel)
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
+        src_root = os.path.join(REPO_DIR, 'glider_config_files_json',
+                                copy_from.split('-')[0], copy_from)
+        for subdir, _ in subdirs:
+            src_dir = os.path.join(src_root, subdir)
+            files = [f for f in sorted(glob.glob(os.path.join(src_dir, '*.json')))
+                     if os.path.basename(f) not in skip_names]
+            if not files:
+                missing = 'sensor_defs.json' + ('' if instruments is not None
+                                                else ' and instruments.json')
+                warnings.append(f'{copy_from} has no {subdir}/ files to copy, so {subdir}/'
+                                f'{missing} still need to be added.')
+                continue
+            for f in files:
+                rel = os.path.join(subdir, os.path.basename(f))
                 try:
-                    shutil.copy2(f, dst)
+                    shutil.copy2(f, os.path.join(config_dir, rel))
                     written.append(rel)
                 except OSError as e:
                     errors.append(str(e))
 
-    return jsonify({'ok': True, 'written': written, 'errors': errors})
+    # Write instruments.json from the supplied list (ERDDAP)
+    if instruments is not None:
+        for subdir, _ in subdirs:
+            rel = os.path.join(subdir, 'instruments.json')
+            try:
+                with open(os.path.join(config_dir, rel), 'w', encoding='utf-8') as f:
+                    json.dump(instruments, f, indent=4)
+                written.append(rel)
+            except OSError as e:
+                errors.append(str(e))
+
+    return jsonify({'ok': True, 'written': written, 'errors': errors, 'warnings': warnings})
 
 
 # ── Sensor Sets ───────────────────────────────────────────────────────────────

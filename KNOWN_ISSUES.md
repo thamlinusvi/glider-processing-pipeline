@@ -90,32 +90,12 @@ restored (40 variables including `salinity`, matching its pre-corruption shape).
 the identical unfixed pattern but aren't invoked anywhere in this pipeline's stage commands
 (confirmed via grep of `app/pipeline/stages.py`) — left as-is, not worth touching unused code.
 
-## Deployments needing reprocessing (data already produced with wrong config)
+## Deployment configs still to create (instrument audit, 2026-12-03)
 
-⚠️ **`uvi_02-20260429T1420` — profile + QC output carries a BB3SLO instrument the glider
-didn't have. Reprocess Stages 3 → 6 → 7 → 8 → 9 on the server.** Found 2026-12-03 by checking
-every uvi deployment's `instrument_*` metadata on the Rutgers ERDDAP
-(`slocum-data.marine.rutgers.edu/erddap`, all 30 uvi datasets) against the server's
-`glider_config_files_json/<glider>/<dep>/*/instruments.json`. Rutgers lists the
-`WET Labs {Sea-Bird WETLabs} ECO Triplet BB3SLO scattering sensor` (`instrument_bb3slo`,
-serial 9030, calibrated 2024-08-15) on **only** `uvi_02-20241105T1313` and `uvi_02-20250211T1347`.
-The server's `uvi_02-20260429T1420/science_profile/instruments.json` also had it (with a stale
-2024-03-18 calibration date) — most likely carried forward by copying a previous deployment's
-config. The entry was removed 2026-12-03, but the existing 845 profile NCs (Stage 3, built
-2026-06-06) and everything derived from them (Stage 6 fix_metadata, Stage 8 QC, Stage 9 report)
-still contain the `instrument_bb3slo` variable and its listing in `platform:instruments`. Its
-828 trajectory NCs are unaffected (`science_trajectory` never listed it). Its preflight (Stage 7)
-is currently `needs_review`, so that panel will need confirming during the rerun.
-Metadata-only: the BB3SLO is externally mounted ("no data flow through glider") and no
-`sensor_defs.json` references it, so no data variables change. **Remove this entry once the
-rerun is done.**
-
-Related config fixes made at the same time that need **no** reprocessing:
-- `uvi_02-20250211T1347/science_trajectory/instruments.json` was missing the BB3SLO its
-  `science_profile` had — added (identical entry). Stage 4 has never been run for this
-  deployment, so no wrong trajectory output exists; the first Stage 4 run will be correct.
-- `uvi_02-20241105T1313` has **no config folder on the server at all**; when created, it must
-  include the BB3SLO entry (Rutgers lists it).
+- `uvi_02-20241105T1313` has **no config folder on the server at all**. When it is created it
+  must include the WET Labs ECO Triplet BB3SLO (`instrument_bb3slo`, serial 9030, calibrated
+  2024-08-15): the Rutgers ERDDAP lists it on only this deployment and `uvi_02-20250211T1347`.
+  Generate Config's "Instruments from ERDDAP" option builds the right `instruments.json`.
 
 ## Active bugs affecting real QC output
 

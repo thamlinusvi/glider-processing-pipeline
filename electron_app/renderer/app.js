@@ -3141,6 +3141,45 @@ async function showGenerateConfigModal (dep) {
     })
   }
 
+  // Instruments from ERDDAP: when used, instruments.json is written from this list
+  // instead of being copied from the "copy from" deployment.
+  let erddapInstruments = []          // [{ inst, cb }]
+  const useErddapInst = h('input', { type: 'checkbox', id: 'gen-inst-use', style: 'margin-right:6px' })
+  const instList = h('div', { style: 'margin:6px 0 0 22px' })
+  const instWrap = h('div', {},
+    h('div', { style: 'font-size:12px;color:#8a9bac' },
+      'Fetch from ERDDAP to build instruments.json from the dataset\'s instrument list. ' +
+      'Otherwise it is copied from the deployment below.'))
+
+  function renderInstruments (list) {
+    erddapInstruments = list.map(inst => {
+      const a  = inst.attrs || {}
+      const cb = h('input', { type: 'checkbox', checked: true, style: 'margin-right:6px' })
+      const meta = [a.serial_number ? `S/N ${a.serial_number}` : null,
+                    a.calibration_date ? `cal ${a.calibration_date}` : null].filter(Boolean).join(', ')
+      const el = h('label', { style: 'display:flex;align-items:center;cursor:pointer;font-size:13px;margin-bottom:3px' },
+        cb, h('span', {}, `${a.long_name || inst.nc_var_name}`),
+        h('span', { style: 'color:#8a9bac;margin-left:6px' }, meta ? `(${inst.nc_var_name} · ${meta})` : `(${inst.nc_var_name})`))
+      return { inst, cb, el }
+    })
+    instWrap.innerHTML = ''
+    if (!erddapInstruments.length) {
+      useErddapInst.checked = false
+      instWrap.appendChild(h('div', { style: 'font-size:12px;color:#e6a23c' },
+        'No instrument variables in this ERDDAP dataset — instruments.json will be copied from the deployment below.'))
+      return
+    }
+    useErddapInst.checked = true
+    instList.style.opacity = '1'
+    instList.innerHTML = ''
+    erddapInstruments.forEach(({ el }) => instList.appendChild(el))
+    instWrap.appendChild(h('label', { for: 'gen-inst-use',
+      style: 'display:flex;align-items:center;cursor:pointer;font-size:13px;font-weight:600' },
+      useErddapInst, `Use instruments from ERDDAP (${erddapInstruments.length} found)`))
+    instWrap.appendChild(instList)
+  }
+  useErddapInst.onchange = () => { instList.style.opacity = useErddapInst.checked ? '1' : '0.4' }
+
   fetchBtn.onclick = async () => {
     const url = erddapInput.value.trim()
     if (!url) return
@@ -3151,6 +3190,7 @@ async function showGenerateConfigModal (dep) {
       const r = await apiFetch(`/api/erddap/fetch?url=${encodeURIComponent(url)}`)
       if (r.error) throw new Error(r.error)
       setFields(r)
+      renderInstruments(r.instruments || [])
       statusEl.textContent = 'Fields updated from ERDDAP.'
       statusEl.style.color = '#27ae60'
     } catch (e) {
@@ -3189,7 +3229,7 @@ async function showGenerateConfigModal (dep) {
 
   // Copy-from selector (instruments.json + sensor_defs)
   const copyFromSel = h('select', { class: 'form-input' })
-  copyFromSel.appendChild(h('option', { value: '' }, '— none —'))
+  copyFromSel.appendChild(h('option', { value: '' }, '— none (copy nothing) —'))
   if (sameDeps.length) {
     const grp = document.createElement('optgroup')
     grp.label = `Same glider — ${glider}`
@@ -3221,16 +3261,27 @@ async function showGenerateConfigModal (dep) {
       copy_from:        copyFromSel.value,
       subdirs,
     }
+    if (erddapInstruments.length && useErddapInst.checked) {
+      const chosen = erddapInstruments.filter(({ cb }) => cb.checked).map(({ inst }) => inst)
+      if (!chosen.length) {
+        statusEl.textContent = 'Select at least one instrument, or untick "Use instruments from ERDDAP".'
+        statusEl.style.color = '#e74c3c'
+        return
+      }
+      payload.instruments = chosen
+    }
     generateBtn.disabled    = true
     generateBtn.textContent = 'Generating…'
     try {
-      await apiFetch(`/api/deployment/${encodeURIComponent(dep)}/metadata/generate`, {
+      const res = await apiFetch(`/api/deployment/${encodeURIComponent(dep)}/metadata/generate`, {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
         body:    JSON.stringify(payload),
       })
       closeModal()
       await renderMetadata()
+      const notes = [...(res.warnings || []), ...(res.errors || []).map(e => 'Error: ' + e)]
+      if (notes.length) alert('Config generated, but:\n\n' + notes.join('\n'))
     } catch (e) {
       statusEl.textContent    = 'Error: ' + e.message
       statusEl.style.color    = '#e74c3c'
@@ -3269,8 +3320,14 @@ async function showGenerateConfigModal (dep) {
         ...fieldRows,
         sep.cloneNode(),
         h('div', { class: 'form-group' },
-          h('label', { class: 'form-label' }, 'Copy instruments & sensor defs from'),
-          copyFromSel),
+          h('label', { class: 'form-label' }, 'Instruments (instruments.json)'),
+          instWrap),
+        sep.cloneNode(),
+        h('div', { class: 'form-group' },
+          h('label', { class: 'form-label' }, 'Copy sensor defs (and instruments, unless from ERDDAP) from'),
+          copyFromSel,
+          h('div', { style: 'font-size:11px;color:#8a9bac;margin-top:4px' },
+            'Copied only into the folders ticked above.')),
         statusEl),
       h('div', { class: 'modal-footer' },
         h('button', { class: 'btn-secondary', onclick: closeModal }, 'Cancel'),
