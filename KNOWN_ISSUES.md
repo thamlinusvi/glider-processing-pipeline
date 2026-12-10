@@ -97,6 +97,75 @@ the identical unfixed pattern but aren't invoked anywhere in this pipeline's sta
   2024-08-15): the Rutgers ERDDAP lists it on only this deployment and `uvi_02-20250211T1347`.
   Generate Config's "Instruments from ERDDAP" option builds the right `instruments.json`.
 
+## AD2CP data not yet on the server (audit 2026-12-07)
+
+Rutgers ERDDAP lists a Nortek Glider1000 AD2CP on 5 uvi missions. Two have no AD2CP data on the
+server yet, and can't be processed in the AD2CP tab until it arrives in `ad2cp/<deployment>/`:
+- **`uvi_01-20251106T1338`** (AD2CP S/N 104650) — the data is on a different computer and still
+  has to be found and transferred. The server config already lists the AD2CP, so the dashboard
+  shows "listed in instruments.json — no data file" until then.
+- **`uvi_02-20260803T1331`** (AD2CP S/N 104645) — the glider hasn't been recovered yet, so the
+  AD2CP data doesn't exist anywhere yet. This mission also has no glider data or config on the
+  server; transfer both after recovery.
+
+Remove each entry once its AD2CP file is in `ad2cp/<deployment>/` on the server.
+
+## NC files built from blank-platform configs (configs fixed 2026-12-10; outputs not rebuilt)
+
+Generate Config used to build `deployment.json` from the blank `raw_json` template, so 9 server
+configs had a blank `platform` block (no serial number, `wmo_id` " ", "Slocum G2") and were missing
+`wmo_platform_code`, `gts_ingest`, `institution_name`, `references`, `cdm_data_type` and
+`institution`. The generator is fixed and all 9 configs were patched from ERDDAP (backup:
+`E:\Glider_Lab\config_backup_20261210\`), but **NC files already built from them still carry the
+blank metadata** until Stages 3–5 are rerun:
+uvi_01-20230921T1324, -20240809T1334, -20240828T1337, -20241004T1402, -20250318T2008,
+-20251106T1338, -20261110T1759; uvi_02-20231102T1447, -20241105T1313.
+The OG1 export reads the configs (not the NC attributes) for serial/WMO, so it isn't blocked.
+Remove this entry once those deployments have been reprocessed.
+
+`featureType` in `global_attributes.json` is inconsistent across *all* configs, including the
+correct ones (e.g. uvi_02-20260429T1420 science_profile says "Trajectory"). Stage 6
+`fix_metadata` sets the right value in the profile NC, so this was left alone.
+
+## QC gaps vs the OceanGliders SOPs (found 2026-12-09, not yet fixed)
+
+Found while comparing our QC with the OceanGliders **Oxygen SOP v1.0** (released 2022,
+https://oceangliderscommunity.github.io/Oxygen_SOP/sections/oxygen_rtqc.html) and the OG1.0
+format manual for the planned OG1 export (`docs/OG1_MAPPING.md`). The OG1 export does not need
+these to run, but every one changes our QC output, so impact-check before fixing.
+
+⚠️ **1. No spike test on oxygen.** The SOP's "Outlier and spike check" flags oxygen bad (4) when
+`|V2 − (V3+V1)/2| − |(V3−V1)/2|` exceeds 50 µmol/kg (pressure < 500 dbar) or 25 µmol/kg
+(≥ 500 dbar), within one dive or climb. Our oxygen QC is gross range + flat line only:
+`qc/config/global_regional/usvi_configs.yml` (`oxygen_concentration`/`oxygen_saturation` blocks,
+~74-92) and `qc/config/gross_flatline/optode_*_gross_flatline.yml`. The spike test runs on CTD
+variables only. **Fix:** add a QARTOD `spike_test` block for `oxygen_concentration` in
+`usvi_configs.yml` (config only, no code). Note the SOP thresholds are µmol/kg; ours are µmol/L.
+
+⚠️ **2. Bad CTD flags are not passed on to oxygen.** The SOP's "Bad P/T/S QC spreading": if
+pressure or temperature is flagged 4, oxygen is set to 4; if salinity is bad, oxygen is set to 3
+(oxygen is computed and compensated using them). Nothing in `rugliderqc/scripts/` does this —
+`summarize_qartod_flags.py` summarises each variable's own tests only. **Fix:** a small new step
+after `summarize_qartod_flags` in Stage 8 (`app/pipeline/stages.py` ~257-266) that raises the
+oxygen summary flags from the CTD summary flags. That is a `rugliderqc` change, so it needs a
+Docker rebuild.
+
+**3. No QC on time or position.** OG1 has `TIME_QC`, `LATITUDE_QC`, `LONGITUDE_QC`, `DEPTH_QC`
+and `*_GPS_QC` variables. No SOP defines tests for them, and we run none, so the OG1 export will
+set them to 0 ("no QC applied"). That's allowed, but optional cheap checks would close it: QARTOD
+`location_test` on lat/lon/GPS fixes, a time-increasing check, and a depth range check (0–10000 m).
+
+Related corrections the SOPs recommend (they change the data itself, not just flags):
+- **Oxygen:** salinity and pressure compensation, output in µmol/kg, sensor drift correction, and
+  a daylight near-surface noise (light intrusion) check. Response-time correction is already
+  done by our `time_shift` step.
+- **CTD:** thermal-lag correction (Salinity SOP delayed mode, Garau et al. 2011). We only flag
+  hysteresis today.
+
+The Salinity SOP's real-time QC chapter is still unwritten ("XXX"), so there is nothing to
+compare our CTD tests against yet. Ours (gross range, flat line, spike, rate of change,
+hysteresis) cover everything the Oxygen SOP asks of CTD data.
+
 ## Active bugs affecting real QC output
 
 ⚠️ **`TA-salinity-regressions.yml` has no USVI region, so Total Alkalinity/Aragonite

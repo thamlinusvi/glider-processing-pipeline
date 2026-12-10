@@ -1760,7 +1760,49 @@ def erddap_fetch():
         if erddap_key in nc_global and nc_global[erddap_key].strip():
             result[our_key] = nc_global[erddap_key]
     result['instruments'] = _erddap_instruments(rows)
+    result['platform']    = _erddap_platform(rows)
     return jsonify(result)
+
+
+def _erddap_platform(rows):
+    """deployment.json "platform" block from the attributes of ERDDAP's `platform`
+    variable (serial_number, wmo_id, model, os_version, …). {} when absent."""
+    out = {}
+    for row in rows:
+        if len(row) >= 5 and row[0] == 'attribute' and row[1] == 'platform' \
+                and row[2] not in _ERDDAP_SKIP_ATTRS and row[2] != 'ioos_category':
+            out[row[2]] = _erddap_attr_value(row[3], row[4])
+    return out
+
+
+def _is_blank(v):
+    return v is None or (isinstance(v, str) and not v.strip())
+
+
+def _config_platform_ok(dep_name):
+    """True when <dep>/science_profile/deployment.json has a real platform block
+    (a non-blank serial_number) — i.e. it wasn't built from the blank raw_json template."""
+    path = os.path.join(REPO_DIR, 'glider_config_files_json', dep_name.split('-')[0],
+                        dep_name, 'science_profile', 'deployment.json')
+    try:
+        with open(path, encoding='utf-8-sig') as f:
+            plat = json.load(f).get('platform') or {}
+    except Exception:
+        return False
+    return isinstance(plat, dict) and not _is_blank(plat.get('serial_number'))
+
+
+def _find_base_deployment(glider, exclude_dep):
+    """Most recent config deployment of `glider` whose platform block is filled in,
+    or None. Used as the GA/deployment.json base so blank template values never
+    get copied forward."""
+    glider_dir = os.path.join(REPO_DIR, 'glider_config_files_json', glider)
+    if not os.path.isdir(glider_dir):
+        return None
+    for d in sorted(os.listdir(glider_dir), reverse=True):
+        if d.startswith(glider + '-') and d != exclude_dep and _config_platform_ok(d):
+            return d
+    return None
 
 
 # ERDDAP data type -> instruments.json "type" (numpy-style codes gncutils expects)
@@ -1819,7 +1861,28 @@ def generate_metadata_files(dep):
     # to the previous deployment so those two files are built the same way as before.
     copy_from    = data.get('copy_from', '').strip()
     subdirs_req  = data.get('subdirs', [])   # list of subdir names; empty = all three
-    base_from    = copy_from or _find_prev_deployment(glider, dep)
+    # GA/deployment.json base: copy_from if its platform block is filled in, else the
+    # newest same-glider config that is; only then the old fallbacks (which may be blank).
+    if copy_from and _config_platform_ok(copy_from):
+        base_from = copy_from
+    else:
+        base_from = (_find_base_deployment(glider, dep) or copy_from
+                     or _find_prev_deployment(glider, dep))
+
+    # platform: optional dict from ERDDAP's `platform` variable; replaces the base
+    # deployment.json "platform" block. erddap_global: optional ERDDAP NC_GLOBAL
+    # wmo_id / wmo_platform_code / gts_ingest, written into deployment.json's
+    # global_attributes block (gncutils merges that block over global_attributes.json).
+    platform_in = data.get('platform')
+    if platform_in is not None and (not isinstance(platform_in, dict) or not platform_in
+                                    or not all(isinstance(k, str) for k in platform_in)):
+        return jsonify({'error': 'platform must be a non-empty object'}), 400
+    erddap_global = data.get('erddap_global') or {}
+    if not isinstance(erddap_global, dict):
+        return jsonify({'error': 'erddap_global must be an object'}), 400
+    erddap_global = {k: str(erddap_global[k]).strip() for k in
+                     ('wmo_id', 'wmo_platform_code', 'gts_ingest')
+                     if not _is_blank(erddap_global.get(k))}
 
     # instruments: optional list of {nc_var_name, type, attrs} (from ERDDAP). When
     # given, instruments.json is written from it instead of copied from copy_from.
@@ -1917,17 +1980,25 @@ def generate_metadata_files(dep):
     for k in _mission_keys:
         if user_fields.get(k):
             ga_sub[k] = user_fields[k]
+    if platform_in is not None:
+        base_plat = deployment.get('platform') if isinstance(deployment.get('platform'), dict) else {}
+        # Keep filled-in base keys ERDDAP doesn't have; drop blank template leftovers.
+        plat = {k: v for k, v in base_plat.items() if not _is_blank(v)}
+        plat.update(platform_in)
+        deployment['platform'] = plat
+        for k in ('wmo_id', 'wmo_platform_code'):
+            if k not in erddap_global and not _is_blank(platform_in.get(k)):
+                erddap_global[k] = str(platform_in[k]).strip()
+        if _is_blank(ga_sub.get('institution_name')) and not _is_blank(platform_in.get('owner')):
+            ga_sub['institution_name'] = platform_in['owner']
+    ga_sub.update(erddap_global)
     deployment['global_attributes'] = ga_sub
-    # Keep the platform variable's "instruments" list in step with instruments.json
-    if instruments is not None and isinstance(deployment.get('platform'), dict):
-        deployment['platform'] = dict(deployment['platform'],
-                                      instruments=','.join(i['nc_var_name'] for i in instruments))
 
     config_dir = os.path.join(REPO_DIR, 'glider_config_files_json', glider, dep)
     # (subdir, cdm_data_type override or None to keep base value)
     _all_subdirs = [
         ('science_profile',    None),
-        ('science_trajectory', None),
+        ('science_trajectory', 'Trajectory'),
         ('trajectory_flight',  'Trajectory'),
     ]
     subdirs = [(s, c) for s, c in _all_subdirs
@@ -1942,13 +2013,30 @@ def generate_metadata_files(dep):
         dep_out = dict(deployment)
         if cdm_override:
             ga_out['cdm_data_type'] = cdm_override
-            # trajectory_flight is pure Trajectory — no profile-specific attributes
+            # trajectory files are pure Trajectory — no profile-specific attributes
             ga_out.pop('cdm_profile_variables', None)
             dep_ga = dict(dep_out.get('global_attributes', {}))
             dep_ga['cdm_data_type'] = cdm_override
             dep_ga.pop('cdm_profile_variables', None)
             dep_out = dict(dep_out)
             dep_out['global_attributes'] = dep_ga
+        # Keep the platform variable's "instruments" list in step with the
+        # instruments.json this folder ends up with (ERDDAP list, else copy_from's).
+        inst_names = None
+        if instruments is not None:
+            inst_names = [i['nc_var_name'] for i in instruments]
+        elif copy_from:
+            src_inst = os.path.join(REPO_DIR, 'glider_config_files_json', copy_from.split('-')[0],
+                                    copy_from, subdir, 'instruments.json')
+            try:
+                with open(src_inst, encoding='utf-8-sig') as f:
+                    inst_names = [i['nc_var_name'] for i in json.load(f)
+                                  if isinstance(i, dict) and i.get('nc_var_name')]
+            except Exception:
+                inst_names = None
+        if inst_names and isinstance(dep_out.get('platform'), dict):
+            dep_out = dict(dep_out, platform=dict(dep_out['platform'],
+                                                  instruments=','.join(inst_names)))
         for fname, obj in [('global_attributes.json', ga_out), ('deployment.json', dep_out)]:
             fpath = os.path.join(dst_dir, fname)
             try:

@@ -37,11 +37,13 @@ This file is held to a high bar — treat it as a living document, not a one-tim
 - **Backend:** `electron_app/python/server.py` (~6000 lines) — a **Flask app**
   (`app.run(..., threaded=True, ...)`), NOT just a generic HTTP API layer. It wraps
   `app/pipeline/stages.py` + `app/pipeline/state.py` **unmodified** (its own docstring says
-  so) — those two files, not server.py, are the actual pipeline backbone. Host Python needs
-  numpy/xarray/netCDF4-or-h5py/matplotlib/pandas/contextily/pyproj/PyYAML — there's no
-  `requirements.txt` anywhere; `electron_app/package.json`'s `install-python` script only does
-  `pip install flask`, so most deps must already be present in the host's `python`/conda env
-  (failures surface lazily, the first time a feature that needs them is used, not at startup).
+  so) — those two files, not server.py, are the actual pipeline backbone. Host-Python deps are
+  listed in `electron_app/python/requirements.txt` (filled in 2026-12-10 from the actual
+  imports of server.py and the Stage 6/7/9 scripts; minimums = server versions) — note
+  **`gliderad2cp` runs on the host**: all AD2CP processing is native, not Docker.
+  `electron_app/package.json`'s `install-python` script still only does `pip install flask`,
+  so run `py -m pip install -r electron_app/python/requirements.txt` on a new machine
+  (missing deps otherwise surface lazily, the first time a feature needs them, not at startup).
 - **Frontend:** `electron_app/renderer/app.js` (~6000 lines, vanilla JS, no framework) +
   `index.html` + `styles.css` (~3600 lines).
 - **Launch:** `start_app.bat` → `cd electron_app && npm start` (Electron app only, the only

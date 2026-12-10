@@ -3210,6 +3210,38 @@ async function showGenerateConfigModal (dep) {
   }
   useErddapInst.onchange = () => { instList.style.opacity = useErddapInst.checked ? '1' : '0.4' }
 
+  // Platform from ERDDAP: when used, deployment.json's "platform" block (serial number,
+  // WMO ID, model, OS version…) and its WMO/GTS global attributes come from ERDDAP.
+  let erddapPlatform = null           // platform attrs object, or null
+  let erddapGlobal   = {}             // { wmo_id, wmo_platform_code, gts_ingest }
+  const useErddapPlat = h('input', { type: 'checkbox', id: 'gen-plat-use', style: 'margin-right:6px' })
+  const platWrap = h('div', {},
+    h('div', { style: 'font-size:12px;color:#8a9bac' },
+      'Fetch from ERDDAP to fill deployment.json\'s platform block (serial number, WMO ID, model…). ' +
+      'Otherwise it is copied from the most recent complete config of this glider.'))
+
+  function renderPlatform (plat, glob) {
+    erddapPlatform = plat && Object.keys(plat).length ? plat : null
+    erddapGlobal   = {}
+    ;['wmo_id', 'wmo_platform_code', 'gts_ingest'].forEach(k => { if (glob[k]) erddapGlobal[k] = glob[k] })
+    platWrap.innerHTML = ''
+    if (!erddapPlatform) {
+      useErddapPlat.checked = false
+      platWrap.appendChild(h('div', { style: 'font-size:12px;color:#e6a23c' },
+        'No platform variable in this ERDDAP dataset — the platform block will be copied from the most recent complete config of this glider.'))
+      return
+    }
+    useErddapPlat.checked = true
+    const p = erddapPlatform
+    const meta = [p.model || p.long_name, p.serial_number ? `S/N ${p.serial_number}` : null,
+                  (p.wmo_id || erddapGlobal.wmo_id) ? `WMO ${p.wmo_id || erddapGlobal.wmo_id}` : null,
+                  p.os_version ? `OS ${p.os_version}` : null].filter(Boolean).join(' · ')
+    platWrap.appendChild(h('label', { for: 'gen-plat-use',
+      style: 'display:flex;align-items:center;cursor:pointer;font-size:13px;font-weight:600' },
+      useErddapPlat, 'Use platform metadata from ERDDAP'))
+    platWrap.appendChild(h('div', { style: 'margin:4px 0 0 22px;font-size:12px;color:#8a9bac' }, meta))
+  }
+
   fetchBtn.onclick = async () => {
     const url = erddapInput.value.trim()
     if (!url) return
@@ -3221,6 +3253,7 @@ async function showGenerateConfigModal (dep) {
       if (r.error) throw new Error(r.error)
       setFields(r)
       renderInstruments(r.instruments || [])
+      renderPlatform(r.platform || {}, r)
       statusEl.textContent = 'Fields updated from ERDDAP.'
       statusEl.style.color = '#27ae60'
     } catch (e) {
@@ -3300,6 +3333,10 @@ async function showGenerateConfigModal (dep) {
       }
       payload.instruments = chosen
     }
+    if (erddapPlatform && useErddapPlat.checked) {
+      payload.platform      = erddapPlatform
+      payload.erddap_global = erddapGlobal
+    }
     generateBtn.disabled    = true
     generateBtn.textContent = 'Generating…'
     try {
@@ -3348,6 +3385,10 @@ async function showGenerateConfigModal (dep) {
             'Paste any ERDDAP URL. Fetch populates the fields below. Creator, publisher, and vertical units are set automatically — configure them in Settings.')),
         sep.cloneNode(),
         ...fieldRows,
+        sep.cloneNode(),
+        h('div', { class: 'form-group' },
+          h('label', { class: 'form-label' }, 'Platform (deployment.json)'),
+          platWrap),
         sep.cloneNode(),
         h('div', { class: 'form-group' },
           h('label', { class: 'form-label' }, 'Instruments (instruments.json)'),
