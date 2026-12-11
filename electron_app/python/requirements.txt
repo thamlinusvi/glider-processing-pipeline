@@ -20,6 +20,7 @@ PyYAML>=6.0
 pyproj>=3.6
 contextily>=1.6
 cartopy>=0.22
-cmocean>=3.0
+# 3.x fails to import with numpy 2 (AttributeError: np.unicode_)
+cmocean>=4.0
 plotly>=5.0
 gliderad2cp>=0.0.10

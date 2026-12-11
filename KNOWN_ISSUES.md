@@ -110,6 +110,26 @@ server yet, and can't be processed in the AD2CP tab until it arrives in `ad2cp/<
 
 Remove each entry once its AD2CP file is in `ad2cp/<deployment>/` on the server.
 
+## Config copies disagree; uvi_02-20260429T1420 trajectory has the wrong sensors (found 2026-12-11, not yet fixed)
+
+`glider_config_files_json/uvi_*` is git-ignored, so the server (13 deployments, the master copy),
+this PC (4, older) and the test laptop (12-10 snapshot of the server) have drifted apart.
+Checked against ERDDAP:
+- ⚠️ **uvi_02-20260429T1420**: the server's `science_trajectory/instruments.json` (and both of
+  this PC's folders) list the **previous mission's** sensors — optode **1082**, CTD **212386** —
+  instead of ERDDAP's optode **1025**, CTD **212390**. The server's `science_profile` has the right
+  serials but the CTD `calibration_date` is 2023-03-08; ERDDAP says **2025-12-01**. Trajectory NC
+  files for this deployment carry the wrong sensor metadata until Stages 4–5 are rerun.
+- `platform.instruments` omits `instrument_adcp` (uvi_01-20260114T1932) and `instrument_bb3slo`
+  (uvi_02-20250211T1347) though both are in `instruments.json` (ERDDAP's own platform attribute
+  omits them).
+- No `trajectory_flight` folder on the server for uvi_02-20250211T1347 or uvi_02-20260429T1420,
+  so Stage 5 can't run for them.
+
+**Fix plan:** rerun Generate Config with the new code (ERDDAP platform + instruments, all three
+folders) for these deployments on the master copy, then copy the server's configs to the PC and
+laptop. Then rerun Stages 4–5 for uvi_02-20260429T1420.
+
 ## NC files built from blank-platform configs (configs fixed 2026-12-10; outputs not rebuilt)
 
 Generate Config used to build `deployment.json` from the blank `raw_json` template, so 9 server

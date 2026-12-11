@@ -6407,7 +6407,8 @@ async function renderAdcp () {
     const ctrl = new AbortController()
     adcpCtrl[id] = ctrl
 
-    let receivedDone = false
+    let receivedDone   = false
+    let cmoceanWarning = null   // set if the backend logs "WARNING: cmocean …"
     try {
       const resp = await fetch(`${API}/api/adcp/run/${id}`, {
         method: 'POST',
@@ -6432,7 +6433,13 @@ async function renderAdcp () {
             if (evt.type === 'log') {
               adcpLogs[id].push(evt.line)
               appendLog(logEl, evt.line)
+              if (/^WARNING: cmocean/.test(evt.line)) cmoceanWarning = evt.line
             } else if (evt.type === 'done') {
+              if (cmoceanWarning) {
+                // Shown after the stage ends so it can't be lost in a long log.
+                setTimeout(() => alert(`${label || id} finished, but cmocean is broken on this machine:\n\n` +
+                  cmoceanWarning.replace(/^WARNING: /, '')), 0)
+              }
               receivedDone = true
               stopTimer()
               const success = evt.success

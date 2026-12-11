@@ -5908,6 +5908,12 @@ below assess instrument health and configuration, not acoustic performance in wa
     log(f'Overall result: {ok_str} ({n_pass}/{n_total} checks)')
 
 
+# Logged when cmocean fails to load. The AD2CP tab matches the "WARNING: cmocean" prefix
+# and shows a pop-up when the stage finishes, so a broken cmocean is never silent.
+_CMOCEAN_WARNING = ('WARNING: cmocean failed to load ({err}) — plots use fallback matplotlib '
+                    'colormaps. Fix: py -3.10 -m pip install --upgrade "cmocean>=4.0"')
+
+
 def _adcp_generate_plots(base_dir, run_dir, is_test, opts, log):
     import matplotlib
     matplotlib.use('Agg')
@@ -5920,10 +5926,10 @@ def _adcp_generate_plots(base_dir, run_dir, is_test, opts, log):
         import cmocean.cm as cmo
         cmo_balance = cmo.balance
         cmo_speed   = cmo.speed
-    except ImportError:
+    except Exception as e:   # not just ImportError: cmocean 3.x raises AttributeError on numpy 2
         cmo_balance = 'RdBu_r'
         cmo_speed   = 'viridis'
-        log('cmocean not found — using fallback colormaps')
+        log(_CMOCEAN_WARNING.format(err=f'{type(e).__name__}: {e}'))
 
     if is_test:
         shear_path = _rf(run_dir, 'shear_processed.nc')
@@ -6407,9 +6413,10 @@ def _adcp_tidal_filter(run_dir, opts, log):
         import cmocean.cm as cmo
         cmo_balance = cmo.balance
         cmo_amp     = cmo.amp
-    except ImportError:
+    except Exception as e:   # not just ImportError: cmocean 3.x raises AttributeError on numpy 2
         cmo_balance = 'RdBu_r'
         cmo_amp     = 'hot_r'
+        log(_CMOCEAN_WARNING.format(err=f'{type(e).__name__}: {e}'))
 
     log('Loading bias-corrected currents...')
     with _nc_lock:
@@ -6536,8 +6543,9 @@ def _adcp_diagnostics(base_dir, run_dir, opts, log):
     try:
         import cmocean.cm as cmo
         cmo_amp = cmo.amp
-    except ImportError:
+    except Exception as e:   # not just ImportError: cmocean 3.x raises AttributeError on numpy 2
         cmo_amp = 'hot_r'
+        log(_CMOCEAN_WARNING.format(err=f'{type(e).__name__}: {e}'))
 
     log('Loading bias-corrected currents...')
     with _nc_lock:
