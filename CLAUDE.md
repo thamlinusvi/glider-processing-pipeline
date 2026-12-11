@@ -82,7 +82,14 @@ This file is held to a high bar — treat it as a living document, not a one-tim
   `post_processing/`, `logs/` — per-deployment working data, named `<glider>-<timestamp>`
   (e.g. `uvi_01-20260114T1932`).
 - `ad2cp/` — AD2CP raw/processed data; `ad2cp/tests/` holds AD2CP lab-test-mode data.
-- `master_cac/` — Slocum `.cac`/`.ccc` calibration cache files.
+- `master_cac/` — Slocum `.cac`/`.ccc` **sensor-list cache** files (not calibrations): a DBD
+  file only carries its full sensor list once; later files reference `<crc>.cac`, and without it
+  `dbd2asc` **skips the file entirely** ("Can't open cache file …"), silently losing data.
+  Stages 1a/1b copy this folder to `/tmp/slocum_cac`, run `processDbds.sh -c`, then copy any new
+  `.cac` back (`app/pipeline/stages.py` ~66-79, ~101-118). **Tracked in git since 2026-12-11**
+  (was git-ignored, so each machine drifted — the server lacked `a7bf8194.cac`, needed by
+  uvi_02-20260429T1420). Commit new cache files the stages create. `.gitattributes` stores `.cac`
+  as LF (`.ccc` is binary); CRLF vs LF gives byte-identical `dbd2asc` output (tested).
 - `config/cloud/` — real (not `.example`) `credentials.json` (Google client_id/secret, Dropbox
   app_key) and `tokens.json` (OAuth tokens) for cloud upload — gitignored, never commit or
   repeat their values.

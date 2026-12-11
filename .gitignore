@@ -18,7 +18,9 @@ incoming_data/
 dat_files/
 deployments/
 gncutils_slocum_nc_output/
-master_cac/
+# master_cac/ is tracked (since 2026-12-11): each machine had its own set and one was
+# missing the cache needed for uvi_02-20260429T1420. Commit new .cac/.ccc files the
+# Docker stages create.
 
 # ── Sample / scratch data files ───────────────────────────────────────────────
 erddap_uvi02_sample.csv

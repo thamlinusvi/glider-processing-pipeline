@@ -2,3 +2,9 @@
 *.sh        text eol=lf
 *.py        text eol=lf
 Dockerfile  text eol=lf
+
+# Slocum sensor cache files: dbd2asc (Linux, in Docker) writes .cac with LF; store and
+# check out as LF everywhere so copies from the Docker stages don't show as modified.
+# Line endings don't change dbd2asc output (tested 2026-12-11). .ccc files are binary.
+master_cac/*.cac  text eol=lf
+master_cac/*.ccc  binary
