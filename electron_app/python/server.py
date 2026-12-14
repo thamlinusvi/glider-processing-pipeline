@@ -1586,7 +1586,8 @@ def import_metadata_files(dep):
 # older deployment happened to be picked. It lives in raw_json/ (tracked in git) so
 # every machine gets the same template through a normal pull.
 #   {"global_attributes": {...},             -> global_attributes.json
-#    "deployment_global_attributes": {...}}  -> deployment.json's "global_attributes" block
+#    "deployment_global_attributes": {...},  -> deployment.json's "global_attributes" block
+#    "platform_attributes": {...}}           -> deployment.json's "platform" block (glider_type)
 
 # Per-mission fields: typed/fetched in the Generate Config window, never in the template.
 _MISSION_KEYS = ('summary', 'comment', 'project', 'program', 'acknowledgment',
@@ -1614,10 +1615,23 @@ _FOLDER_TYPE_ATTRS = {
 # deployment.json "global_attributes" keys that are per-deployment / per-glider.
 _DEP_GA_PER_DEPLOYMENT = ('deployment', 'deployment_name', 'wmo_id', 'wmo_platform_code',
                           'gts_ingest')
+# Hand-fill placeholders: always written, blank ("") unless this deployment's own config
+# (or, for platform keys, the platform source) already has a value. Not used for anything
+# automatically — gncutils copies them into the NetCDF as-is, so a blank stays blank.
+# trajectory_datetime is only gncutils' fallback when trajectory_name is blank (it never is).
+_PLATFORM_PLACEHOLDERS = ('glider_type', 'instrument', 'comment')
+_DEP_GA_PLACEHOLDERS   = ('deployment_name',)
+_DEP_TOP_PLACEHOLDERS  = ('trajectory_datetime',)
 # Keys that must live in only one of the two template sections. gncutils applies the
 # deployment.json block ON TOP of global_attributes.json, so a key in both silently
 # loses the global_attributes value (this happened with `references`).
 _GA_ONLY_KEYS = ('references',)
+# platform block keys that identify one specific glider (ERDDAP / same-glider config /
+# instruments.json supply them) — never standard values in the template.
+_PLATFORM_IDENTITY_KEYS = ('id', 'serial_number', 'wmo_id', 'wmo_platform_code',
+                           'long_name', 'instruments')
+# Template sections; platform_attributes is optional so an older template file still loads.
+_TEMPLATE_SECTIONS = ('global_attributes', 'deployment_global_attributes', 'platform_attributes')
 
 
 def _template_path():
@@ -1633,6 +1647,7 @@ def _template_reserved_keys():
                              | set(_COMPUTED_GA_KEYS) | folder,
         'deployment_global_attributes': set(_MISSION_KEYS) | set(_DEP_GA_PER_DEPLOYMENT)
                                         | set(_COMPUTED_GA_KEYS) | folder | set(_GA_ONLY_KEYS),
+        'platform_attributes': set(_PLATFORM_IDENTITY_KEYS),
     }
 
 
@@ -1640,12 +1655,12 @@ def _validate_config_template(tmpl):
     """Return an error message, or None when `tmpl` is a well-formed template."""
     if not isinstance(tmpl, dict):
         return 'Template must be a JSON object'
-    unknown = set(tmpl) - {'global_attributes', 'deployment_global_attributes'}
+    unknown = set(tmpl) - set(_TEMPLATE_SECTIONS)
     if unknown:
         return f'Unknown template section(s): {", ".join(sorted(unknown))}'
     reserved = _template_reserved_keys()
-    for section in ('global_attributes', 'deployment_global_attributes'):
-        block = tmpl.get(section)
+    for section in _TEMPLATE_SECTIONS:
+        block = tmpl.get(section, {} if section == 'platform_attributes' else None)
         if not isinstance(block, dict):
             return f'"{section}" must be an object'
         for k, v in block.items():
@@ -1658,6 +1673,9 @@ def _validate_config_template(tmpl):
             if section == 'deployment_global_attributes' and set(bad) <= set(_GA_ONLY_KEYS):
                 return (f'{", ".join(bad)} belongs in "global_attributes" only — a copy in the '
                         'deployment.json block would override it')
+            if section == 'platform_attributes':
+                return (f'"{section}" contains per-glider field(s) that come from ERDDAP or the '
+                        f'glider config: {", ".join(bad)}')
             return (f'"{section}" contains field(s) that the generator or gncutils fills '
                     f'itself: {", ".join(bad)}')
     return None
@@ -1689,10 +1707,17 @@ def _template_from_config(dep_name):
         with open(os.path.join(prof, 'global_attributes.json'), encoding='utf-8-sig') as f:
             ga = json.load(f)
         with open(os.path.join(prof, 'deployment.json'), encoding='utf-8-sig') as f:
-            dep_ga = json.load(f).get('global_attributes') or {}
+            dep_json = json.load(f)
+        dep_ga = dep_json.get('global_attributes') or {}
+        dep_plat = dep_json.get('platform') if isinstance(dep_json.get('platform'), dict) else {}
     except Exception as e:
         return None, f'Could not read {dep_name} science_profile config: {e}'
     reserved = _template_reserved_keys()
+    # Platform section: only the keys the current template already manages (the rest of a
+    # platform block is per-glider), taking the deployment's value when it has one.
+    cur, _ = _load_config_template()
+    plat_out = {k: (str(dep_plat[k]) if not _is_blank(dep_plat.get(k)) else v)
+                for k, v in ((cur or {}).get('platform_attributes') or {'glider_type': ''}).items()}
     ga_out = {k: str(v) for k, v in ga.items() if k not in reserved['global_attributes']}
     # A GA-only key set in the deployment.json block is the value the NetCDF files actually
     # carry (gncutils applies that block on top), so it becomes the template's value.
@@ -1703,6 +1728,7 @@ def _template_from_config(dep_name):
         'global_attributes': dict(sorted(ga_out.items())),
         'deployment_global_attributes': {k: str(v) for k, v in dep_ga.items()
                                          if k not in reserved['deployment_global_attributes']},
+        'platform_attributes': plat_out,
     }
     return tmpl, None
 
@@ -1739,7 +1765,8 @@ def save_config_template():
     if err:
         return jsonify({'error': err}), 400
     out = {'global_attributes': dict(sorted(tmpl['global_attributes'].items())),
-           'deployment_global_attributes': tmpl['deployment_global_attributes']}
+           'deployment_global_attributes': tmpl['deployment_global_attributes'],
+           'platform_attributes': tmpl.get('platform_attributes') or {}}
     path = _template_path()
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -2142,10 +2169,35 @@ def generate_metadata_files(dep):
     src_plat = src_dep.get('platform') if isinstance(src_dep.get('platform'), dict) else {}
     src_ga   = src_dep.get('global_attributes') if isinstance(src_dep.get('global_attributes'), dict) else {}
 
-    # Keep the source's filled-in platform keys ERDDAP doesn't have; drop blank leftovers.
-    plat = {k: v for k, v in src_plat.items() if not _is_blank(v)}
+    # This deployment's own existing deployment.json, so hand-filled placeholder values
+    # survive a regenerate even when the platform comes from ERDDAP or another deployment.
+    own_dep = {}
+    try:
+        with open(os.path.join(REPO_DIR, 'glider_config_files_json', glider, dep,
+                               'science_profile', 'deployment.json'), encoding='utf-8-sig') as f:
+            own_dep = json.load(f)
+    except Exception:
+        own_dep = {}
+    own_plat = own_dep.get('platform') if isinstance(own_dep.get('platform'), dict) else {}
+    own_ga   = own_dep.get('global_attributes') if isinstance(own_dep.get('global_attributes'), dict) else {}
+
+    # Keep every platform key from the source (blank ones as ""), then ERDDAP's values.
+    plat = {k: ('' if _is_blank(v) else v) for k, v in src_plat.items()}
     if platform_in is not None:
-        plat.update(platform_in)
+        plat.update({k: v for k, v in platform_in.items()
+                     if not (_is_blank(v) and not _is_blank(plat.get(k)))})
+    for k in _PLATFORM_PLACEHOLDERS:
+        if not _is_blank(own_plat.get(k)):
+            plat[k] = own_plat[k]
+        elif _is_blank(plat.get(k)):
+            plat[k] = ''
+    # Template platform values (glider_type) are the UVI standard and win; a blank one is a
+    # placeholder that keeps whatever value is already there.
+    for k, v in (tmpl.get('platform_attributes') or {}).items():
+        if not _is_blank(v):
+            plat[k] = v
+        else:
+            plat.setdefault(k, '')
 
     now_iso = datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
 
@@ -2174,8 +2226,13 @@ def generate_metadata_files(dep):
     if _is_blank(ga_sub.get('institution_name')) and not _is_blank(plat.get('owner')):
         ga_sub['institution_name'] = plat['owner']
 
-    deployment = {'glider': glider, 'trajectory_name': dep,
-                  'global_attributes': ga_sub, 'platform': plat}
+    for k in _DEP_GA_PLACEHOLDERS:          # per-deployment: own config only, never copied
+        ga_sub[k] = '' if _is_blank(own_ga.get(k)) else own_ga[k]
+
+    deployment = {'glider': glider, 'trajectory_name': dep}
+    for k in _DEP_TOP_PLACEHOLDERS:
+        deployment[k] = '' if _is_blank(own_dep.get(k)) else own_dep[k]
+    deployment.update(global_attributes=ga_sub, platform=plat)
 
     config_dir = os.path.join(REPO_DIR, 'glider_config_files_json', glider, dep)
     subdirs  = [(s, a) for s, a in _FOLDER_TYPE_ATTRS.items() if not subdirs_req or s in subdirs_req]

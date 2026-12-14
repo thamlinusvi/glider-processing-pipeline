@@ -267,6 +267,85 @@ class TestRegenerateExisting(GenerateConfigTestCase):
         _, dj = self._files(dep)
         self.assertEqual(dj['platform']['instruments'], 'instrument_optode')
 
+    def test_blank_placeholders_always_written(self):
+        # old-style config: placeholders present as ' ', glider_type blank
+        dep = 'uvi_01-20250101T0000'
+        p = os.path.join(self.cfg, 'uvi_01', dep, 'science_profile', 'deployment.json')
+        d = _read(p)
+        d['trajectory_datetime'] = ' '
+        d['global_attributes']['deployment_name'] = ' '
+        d['platform'].update(glider_type=' ', instrument=' ', comment=' ')
+        _write(p, d)
+        self.assertEqual(self._generate(dep).status_code, 200)
+        for sub in ('science_profile', 'science_trajectory', 'trajectory_flight'):
+            _, dj = self._files(dep, sub)
+            self.assertEqual(dj['trajectory_datetime'], '', sub)
+            self.assertEqual(dj['trajectory_name'], dep, sub)    # what gncutils actually uses
+            self.assertEqual(dj['global_attributes']['deployment_name'], '', sub)
+            for k in ('instrument', 'comment'):
+                self.assertEqual(dj['platform'][k], '', f'{sub} platform.{k}')
+            self.assertEqual(dj['platform']['glider_type'], 'Slocum G3s', sub)   # from the template
+        # a new deployment with only an ERDDAP platform still gets the placeholders
+        r = self._generate('uvi_02-20990101T0000', platform={'id': 'uvi_02', 'serial_number': '1107'})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        _, dj = self._files('uvi_02-20990101T0000')
+        self.assertEqual(dj['platform']['glider_type'], 'Slocum G3s')
+        self.assertEqual((dj['platform']['instrument'], dj['platform']['comment']), ('', ''))
+        self.assertEqual(dj['global_attributes']['deployment_name'], '')
+        self.assertEqual(dj['trajectory_datetime'], '')
+
+    def test_template_platform_glider_type(self):
+        self.assertEqual(self.template['platform_attributes'], {'glider_type': 'Slocum G3s'})
+        dep = 'uvi_01-20250101T0000'
+        p = os.path.join(self.cfg, 'uvi_01', dep, 'science_profile', 'deployment.json')
+        d = _read(p)
+        d['platform']['glider_type'] = 'old value'
+        _write(p, d)
+        # template wins over the old config and over ERDDAP
+        r = self._generate(dep, platform={'id': 'uvi_01', 'serial_number': '1108', 'glider_type': 'x'})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        for sub in ('science_profile', 'science_trajectory', 'trajectory_flight'):
+            self.assertEqual(self._files(dep, sub)[1]['platform']['glider_type'], 'Slocum G3s', sub)
+        # a template change reaches the next Generate
+        tmpl = dict(self.template, platform_attributes={'glider_type': 'Slocum G3', 'maker': ''})
+        self.assertEqual(self.client.post('/api/settings/config-template',
+                                          json={'template': tmpl}).status_code, 200)
+        self._generate(dep)
+        plat = self._files(dep)[1]['platform']
+        self.assertEqual(plat['glider_type'], 'Slocum G3')
+        self.assertIn('maker', plat)                       # blank template value = placeholder
+
+    def test_template_platform_rejects_identity_keys(self):
+        for k in ('serial_number', 'wmo_id', 'id', 'instruments'):
+            tmpl = dict(self.template, platform_attributes={k: 'x'})
+            r = self.client.post('/api/settings/config-template', json={'template': tmpl})
+            self.assertEqual(r.status_code, 400, k)
+            self.assertIn(k, r.get_json()['error'])
+        # older template files without the section still load
+        old = {k: v for k, v in self.template.items() if k != 'platform_attributes'}
+        self.assertIsNone(server._validate_config_template(old))
+        r = self.client.get('/api/settings/config-template/from/uvi_02-20250101T0000')
+        self.assertEqual(r.get_json()['template']['platform_attributes'], {'glider_type': 'Slocum G3s'})
+
+    def test_hand_filled_placeholders_survive_regenerate(self):
+        dep = 'uvi_02-20250101T0000'
+        p = os.path.join(self.cfg, 'uvi_02', dep, 'science_profile', 'deployment.json')
+        d = _read(p)
+        d['global_attributes']['deployment_name'] = 'Mission 6'
+        d['platform']['comment'] = 'hand note'
+        _write(p, d)
+        # ERDDAP platform replaces the block but must not wipe hand-filled values
+        r = self._generate(dep, platform={'id': 'uvi_02', 'serial_number': '1107', 'comment': ''})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        _, dj = self._files(dep, 'science_trajectory')
+        self.assertEqual(dj['global_attributes']['deployment_name'], 'Mission 6')
+        self.assertEqual(dj['platform']['comment'], 'hand note')
+        self.assertEqual(dj['platform']['glider_type'], 'Slocum G3s')
+        # deployment_name is per-deployment: never copied into a different deployment
+        self._generate('uvi_02-20990101T0000', platform={'id': 'uvi_02', 'serial_number': '1107'})
+        _, dj = self._files('uvi_02-20990101T0000')
+        self.assertEqual(dj['global_attributes']['deployment_name'], '')
+
     def test_generate_defaults_endpoint(self):
         r = self.client.get('/api/deployment/uvi_02-20250101T0000/metadata/generate-defaults')
         self.assertEqual(r.get_json()['fields']['summary'], 'uvi_02-20250101T0000 summary')

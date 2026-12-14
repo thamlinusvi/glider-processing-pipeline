@@ -39,5 +39,8 @@
     "deployment_global_attributes": {
         "deployment_id": "-1",
         "institution_name": "University of the Virgin Islands"
+    },
+    "platform_attributes": {
+        "glider_type": "Slocum G3s"
     }
 }

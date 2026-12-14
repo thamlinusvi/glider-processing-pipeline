@@ -6845,8 +6845,9 @@ function renderTemplateEditor (container, data) {
   const wrap = h('div', { class: 'tmpl-editor' })
   container.appendChild(wrap)
 
-  const empty = { global_attributes: {}, deployment_global_attributes: {} }
+  const empty = { global_attributes: {}, deployment_global_attributes: {}, platform_attributes: {} }
   let saved   = data.template || empty
+  if (!saved.platform_attributes) saved.platform_attributes = {}
   let working = JSON.parse(JSON.stringify(saved))
   let rawMode = false
   let dirty   = false
@@ -6943,6 +6944,14 @@ function renderTemplateEditor (container, data) {
       'gncutils applies these on top of global_attributes.json, so a field here overrides the same field above. ' +
       'Keep each field in only one place (references is allowed above only).'))
     Object.keys(dga).forEach(k => fieldsWrap.appendChild(fieldRow('deployment_global_attributes', k)))
+    if (!working.platform_attributes) working.platform_attributes = {}
+    const pa = working.platform_attributes
+    fieldsWrap.appendChild(h('h3', { class: 'tmpl-group-title' }, 'deployment.json "platform" block'))
+    fieldsWrap.appendChild(h('p', { class: 'settings-section-desc', style: 'margin:0 0 8px' },
+      "Written into every glider's platform block, replacing what ERDDAP or an older config has. " +
+      'A blank value is left for filling in by hand. Serial number, WMO ID, long_name and the ' +
+      "instrument list are per glider and come from ERDDAP, so they can't be set here."))
+    Object.keys(pa).forEach(k => fieldsWrap.appendChild(fieldRow('platform_attributes', k)))
     if (!Object.keys(ga).length && !Object.keys(dga).length) {
       fieldsWrap.appendChild(h('p', { class: 'settings-section-desc' },
         'The template is empty. Choose a deployment above and click "Load from deployment".'))
@@ -6966,6 +6975,7 @@ function renderTemplateEditor (container, data) {
     try {
       const r = await apiFetch(`/api/settings/config-template/from/${encodeURIComponent(dep)}`)
       working = r.template
+      if (!working.platform_attributes) working.platform_attributes = {}
       setDirty(true)
       renderFields()
       statusEl.textContent = `Loaded from ${dep} — review, then Save template.`

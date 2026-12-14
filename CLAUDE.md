@@ -330,6 +330,24 @@ every field from these sources, in this order (later wins):
   configs ended up with only the rucool URL in every NetCDF. "Load from deployment" in Settings
   honours that precedence when building a template from an old config.
 
+**Hand-fill placeholders are always written, blank (`""`) by default** (`_PLATFORM_PLACEHOLDERS`
+= `platform.glider_type`/`instrument`/`comment`, `_DEP_GA_PLACEHOLDERS` = `deployment_name`,
+`_DEP_TOP_PLACEHOLDERS` = `trajectory_datetime`), so they're there to fill in by hand. A value
+already in the deployment's own config survives a regenerate (ERDDAP can't blank it);
+`deployment_name` is never copied from another deployment; platform keys can come from the
+same-glider platform source. **Blanks are not ignored downstream:** gncutils writes every
+platform key and every global attribute verbatim (`set_platform`/`set_global_attributes`,
+`BaseTrajectoryNetCDFWriter.py:491-506`), so they land in the NetCDF as empty attributes (seen on
+beluga). Harmless — except a blank in the `deployment.json` `global_attributes` block **overrides**
+a filled value of the same key in `global_attributes.json`, so fill a placeholder where it lives.
+`trajectory_datetime` is only gncutils' fallback when `trajectory_name` is blank (it never is).
+
+**The template has a third, optional section, `platform_attributes`** (currently
+`glider_type: "Slocum G3s"`), applied to every folder's `platform` block **after** ERDDAP and the
+old config, so it wins. A blank value there is just a placeholder. Per-glider identity keys
+(`_PLATFORM_IDENTITY_KEYS`: id, serial_number, wmo_id, wmo_platform_code, long_name, instruments)
+are rejected. Template files without the section still load.
+
 `erddap_fetch` uses `_ssl_ctx()` (default context + certifi bundle when installed): Python can't
 fetch a missing intermediate cert the way Windows does, so a fresh machine can fail
 `CERTIFICATE_VERIFY_FAILED` against Rutgers ERDDAP even though the browser works.
