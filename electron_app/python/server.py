@@ -1579,90 +1579,309 @@ def import_metadata_files(dep):
     return jsonify({'results': results})
 
 
-# ── App settings ──────────────────────────────────────────────────────────────
-_SETTINGS_FILE = os.path.join(REPO_DIR, 'glider_config_files_json', 'generator_settings.json')
+# ── Config template (Settings → Config Template) ──────────────────────────────
+# One UVI-wide template holds every "standard" metadata value (institution, links,
+# creator/publisher, conventions, vocabularies, cdm_* …) for BOTH gliders. Generate
+# Config always starts from it, so new configs never inherit values from whichever
+# older deployment happened to be picked. It lives in raw_json/ (tracked in git) so
+# every machine gets the same template through a normal pull.
+#   {"global_attributes": {...},             -> global_attributes.json
+#    "deployment_global_attributes": {...}}  -> deployment.json's "global_attributes" block
 
-_DEFAULT_GENERATOR_SETTINGS = {
-    'field_tags': {
-        'summary':          ['erddap', 'manual'],
-        'comment':          ['erddap', 'manual'],
-        'project':          ['erddap', 'manual'],
-        'program':          ['erddap', 'manual'],
-        'acknowledgment':   ['erddap', 'manual'],
-        'contributor_name': ['erddap', 'manual'],
-        'contributor_role': ['erddap', 'manual'],
-        'sea_name':         ['erddap', 'manual'],
-    },
-    'static_fields': {
-        'creator_name':          '',
-        'creator_email':         '',
-        'creator_institution':   '',
-        'creator_type':          '',
-        'creator_url':           '',
-        'publisher_email':       '',
-        'publisher_institution': '',
-    },
-    'presets': [],
-    'active': None,
+# Per-mission fields: typed/fetched in the Generate Config window, never in the template.
+_MISSION_KEYS = ('summary', 'comment', 'project', 'program', 'acknowledgment',
+                 'contributor_name', 'contributor_role', 'sea_name')
+# Set by the generator itself for each deployment.
+_GENERATED_GA_KEYS = ('id', 'date_created', 'date_issued', 'date_modified',
+                      'date_metadata_modified')
+# Computed and overwritten by gncutils when it writes the NetCDF files
+# (BaseTrajectoryNetCDFWriter; title by the slocum Profile/TrajectoryNetCDFWriter), so a
+# config value for these never reaches the output. Written blank.
+_COMPUTED_GA_KEYS = ('geospatial_bounds', 'geospatial_lat_max', 'geospatial_lat_min',
+                     'geospatial_lon_max', 'geospatial_lon_min', 'geospatial_vertical_max',
+                     'geospatial_vertical_min', 'geospatial_vertical_resolution', 'history',
+                     'source', 'time_coverage_duration', 'time_coverage_end',
+                     'time_coverage_resolution', 'time_coverage_start', 'title')
+# Fixed by the folder's file type, not a choice: gncutils overwrites cdm_data_type and
+# featureType per writer (BaseTrajectoryNetCDFWriter.py:373-376) and Stage 6 sets profile
+# files to TrajectoryProfile (fix_trajectoryprofile_metadata.py). Generate Config writes
+# the values the NetCDF files end up with, so configs and output agree.
+_FOLDER_TYPE_ATTRS = {
+    'science_profile':    {'cdm_data_type': 'TrajectoryProfile', 'featureType': 'TrajectoryProfile'},
+    'science_trajectory': {'cdm_data_type': 'Trajectory',        'featureType': 'trajectory'},
+    'trajectory_flight':  {'cdm_data_type': 'Trajectory',        'featureType': 'trajectory'},
 }
+# deployment.json "global_attributes" keys that are per-deployment / per-glider.
+_DEP_GA_PER_DEPLOYMENT = ('deployment', 'deployment_name', 'wmo_id', 'wmo_platform_code',
+                          'gts_ingest')
+# Keys that must live in only one of the two template sections. gncutils applies the
+# deployment.json block ON TOP of global_attributes.json, so a key in both silently
+# loses the global_attributes value (this happened with `references`).
+_GA_ONLY_KEYS = ('references',)
 
 
-def _load_generator_settings():
-    if os.path.isfile(_SETTINGS_FILE):
-        try:
-            with open(_SETTINGS_FILE, encoding='utf-8') as f:
-                data = json.load(f)
-            # merge defaults for any missing keys
-            merged = dict(_DEFAULT_GENERATOR_SETTINGS)
-            merged.update(data)
-            return merged
-        except Exception:
-            pass
-    return dict(_DEFAULT_GENERATOR_SETTINGS)
+def _template_path():
+    return os.path.join(REPO_DIR, 'glider_config_files_json', 'raw_json',
+                        'uvi_config_template.json')
 
 
-@app.route('/api/settings/generator', methods=['GET'])
-def get_generator_settings():
-    return jsonify(_load_generator_settings())
+def _template_reserved_keys():
+    """{section: keys a template must not contain} — values the generator fills per deployment."""
+    folder = {'cdm_data_type', 'featureType'}
+    return {
+        'global_attributes': set(_MISSION_KEYS) | set(_GENERATED_GA_KEYS)
+                             | set(_COMPUTED_GA_KEYS) | folder,
+        'deployment_global_attributes': set(_MISSION_KEYS) | set(_DEP_GA_PER_DEPLOYMENT)
+                                        | set(_COMPUTED_GA_KEYS) | folder | set(_GA_ONLY_KEYS),
+    }
 
 
-@app.route('/api/settings/generator', methods=['POST'])
-def save_generator_settings():
-    data = request.json or {}
-    current = _load_generator_settings()
-    if 'field_tags' in data:
-        current['field_tags'] = data['field_tags']
-    if 'presets' in data:
-        current['presets'] = data['presets']
-    if 'active' in data:
-        current['active'] = data['active']
+def _validate_config_template(tmpl):
+    """Return an error message, or None when `tmpl` is a well-formed template."""
+    if not isinstance(tmpl, dict):
+        return 'Template must be a JSON object'
+    unknown = set(tmpl) - {'global_attributes', 'deployment_global_attributes'}
+    if unknown:
+        return f'Unknown template section(s): {", ".join(sorted(unknown))}'
+    reserved = _template_reserved_keys()
+    for section in ('global_attributes', 'deployment_global_attributes'):
+        block = tmpl.get(section)
+        if not isinstance(block, dict):
+            return f'"{section}" must be an object'
+        for k, v in block.items():
+            if not isinstance(k, str) or not k.strip():
+                return f'"{section}" has an empty field name'
+            if not isinstance(v, str):
+                return f'"{section}.{k}" must be text'
+        bad = sorted(set(block) & reserved[section])
+        if bad:
+            if section == 'deployment_global_attributes' and set(bad) <= set(_GA_ONLY_KEYS):
+                return (f'{", ".join(bad)} belongs in "global_attributes" only — a copy in the '
+                        'deployment.json block would override it')
+            return (f'"{section}" contains field(s) that the generator or gncutils fills '
+                    f'itself: {", ".join(bad)}')
+    return None
+
+
+def _load_config_template():
+    """(template, None) or (None, error message)."""
+    path = _template_path()
+    if not os.path.isfile(path):
+        return None, (f'Config template not found ({path}). Open Settings → Config Template '
+                      'and load it from a deployment.')
     try:
-        os.makedirs(os.path.dirname(_SETTINGS_FILE), exist_ok=True)
-        with open(_SETTINGS_FILE, 'w', encoding='utf-8') as f:
-            json.dump(current, f, indent=2)
+        with open(path, encoding='utf-8-sig') as f:
+            tmpl = json.load(f)
+    except Exception as e:
+        return None, f'Config template is not valid JSON: {e}'
+    err = _validate_config_template(tmpl)
+    return (None, f'Config template: {err}') if err else (tmpl, None)
+
+
+def _template_from_config(dep_name):
+    """Build a template from an existing deployment's science_profile config (per-deployment
+    fields removed), or (None, error)."""
+    if not _valid_deployment_name(dep_name):
+        return None, 'Invalid deployment name'
+    prof = os.path.join(REPO_DIR, 'glider_config_files_json', dep_name.split('-')[0],
+                        dep_name, 'science_profile')
+    try:
+        with open(os.path.join(prof, 'global_attributes.json'), encoding='utf-8-sig') as f:
+            ga = json.load(f)
+        with open(os.path.join(prof, 'deployment.json'), encoding='utf-8-sig') as f:
+            dep_ga = json.load(f).get('global_attributes') or {}
+    except Exception as e:
+        return None, f'Could not read {dep_name} science_profile config: {e}'
+    reserved = _template_reserved_keys()
+    ga_out = {k: str(v) for k, v in ga.items() if k not in reserved['global_attributes']}
+    # A GA-only key set in the deployment.json block is the value the NetCDF files actually
+    # carry (gncutils applies that block on top), so it becomes the template's value.
+    for k in _GA_ONLY_KEYS:
+        if not _is_blank(dep_ga.get(k)):
+            ga_out[k] = str(dep_ga[k])
+    tmpl = {
+        'global_attributes': dict(sorted(ga_out.items())),
+        'deployment_global_attributes': {k: str(v) for k, v in dep_ga.items()
+                                         if k not in reserved['deployment_global_attributes']},
+    }
+    return tmpl, None
+
+
+def _template_git_status():
+    """'clean' | 'changed' (edited here, not yet committed/shared) | 'untracked' | 'unknown'."""
+    git = shutil.which('git') or r'C:\Program Files\Git\cmd\git.exe'
+    path = _template_path()
+    try:
+        r = subprocess.run([git, '-C', os.path.dirname(path), 'status', '--porcelain', '--',
+                            os.path.basename(path)],
+                           capture_output=True, text=True, timeout=10)
+    except Exception:
+        return 'unknown'
+    if r.returncode != 0:
+        return 'unknown'
+    out = r.stdout.strip()
+    if not out:
+        return 'clean'
+    return 'untracked' if out.startswith('??') else 'changed'
+
+
+@app.route('/api/settings/config-template', methods=['GET'])
+def get_config_template():
+    tmpl, err = _load_config_template()
+    return jsonify({'template': tmpl, 'error': err, 'path': _template_path(),
+                    'git_status': _template_git_status()})
+
+
+@app.route('/api/settings/config-template', methods=['POST'])
+def save_config_template():
+    tmpl = (request.json or {}).get('template')
+    err = _validate_config_template(tmpl)
+    if err:
+        return jsonify({'error': err}), 400
+    out = {'global_attributes': dict(sorted(tmpl['global_attributes'].items())),
+           'deployment_global_attributes': tmpl['deployment_global_attributes']}
+    path = _template_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(out, f, indent=4, ensure_ascii=False)
+            f.write('\n')
     except OSError as e:
         return jsonify({'error': str(e)}), 500
-    return jsonify({'ok': True})
+    return jsonify({'ok': True, 'git_status': _template_git_status()})
+
+
+@app.route('/api/settings/config-template/from/<dep>', methods=['GET'])
+def config_template_from_deployment(dep):
+    """Preview a template built from <dep>'s config. Nothing is written."""
+    tmpl, err = _template_from_config(dep)
+    if err:
+        return jsonify({'error': err}), 400
+    return jsonify({'template': tmpl})
+
+
+# ── Template files viewer (Settings → Template files) ─────────────────────────
+# Read/edit the JSON files in raw_json/ (tracked in git). Only existing *.json files
+# directly in that folder can be read or written — no new files, no subpaths.
+_TEMPLATE_FILE_ROLES = {
+    'uvi_config_template.json':    'Generate Config: standard fields for every glider '
+                                   '(also editable in the Config Template form above)',
+    'trajectory-sensor_defs.json': 'Build Sensor Defs + Sensor Sets: master list of '
+                                   'flight/trajectory sensors',
+    'sci-sensor_defs.json':        'Build Sensor Defs + Sensor Sets: master list of science sensors',
+}
+_TEMPLATE_FILE_NAME_RE = re.compile(r'^[\w.-]+\.json$')
+
+
+def _raw_json_dir():
+    return os.path.join(REPO_DIR, 'glider_config_files_json', 'raw_json')
+
+
+def _template_file_path(name):
+    """Absolute path of an existing raw_json/<name>.json, or None."""
+    if not _TEMPLATE_FILE_NAME_RE.match(name or ''):
+        return None
+    path = os.path.join(_raw_json_dir(), name)
+    return path if os.path.isfile(path) else None
+
+
+def _raw_json_git_status():
+    """{filename: 'changed' | 'untracked'} for raw_json/ files that differ from git;
+    None when git isn't available."""
+    git = shutil.which('git') or r'C:\Program Files\Git\cmd\git.exe'
+    try:
+        r = subprocess.run([git, '-C', _raw_json_dir(), 'status', '--porcelain', '--', '.'],
+                           capture_output=True, text=True, timeout=10)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    out = {}
+    for line in r.stdout.splitlines():
+        name = os.path.basename(line[3:].strip().strip('"'))
+        out[name] = 'untracked' if line.startswith('??') else 'changed'
+    return out
+
+
+@app.route('/api/settings/template-files', methods=['GET'])
+def list_template_files():
+    d = _raw_json_dir()
+    git = _raw_json_git_status()
+    files = []
+    for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if not name.endswith('.json') or not os.path.isfile(os.path.join(d, name)):
+            continue
+        files.append({'name': name, 'size': os.path.getsize(os.path.join(d, name)),
+                      'role': _TEMPLATE_FILE_ROLES.get(name),
+                      'git_status': 'unknown' if git is None else git.get(name, 'clean')})
+    return jsonify({'files': files, 'dir': d})
+
+
+@app.route('/api/settings/template-files/<name>', methods=['GET'])
+def get_template_file(name):
+    path = _template_file_path(name)
+    if not path:
+        return jsonify({'error': f'No template file named {name}'}), 404
+    with open(path, encoding='utf-8-sig', errors='replace') as f:
+        raw = f.read()
+    try:
+        return jsonify({'name': name, 'content': json.loads(raw, parse_constant=_reject_json_constant)})
+    except Exception as e:
+        return jsonify({'name': name, 'error': f'Invalid JSON: {e}', 'raw': raw})
+
+
+@app.route('/api/settings/template-files/<name>', methods=['POST'])
+def save_template_file(name):
+    path = _template_file_path(name)
+    if not path:
+        return jsonify({'error': f'No template file named {name}'}), 404
+    text = (request.json or {}).get('content')
+    if not isinstance(text, str):
+        return jsonify({'error': 'content must be the file text'}), 400
+    try:
+        obj = json.loads(text, parse_constant=_reject_json_constant)
+    except Exception as e:
+        return jsonify({'error': f'Invalid JSON: {e}'}), 400
+    if name == 'uvi_config_template.json':
+        err = _validate_config_template(obj)
+        if err:
+            return jsonify({'error': err}), 400
+    try:
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(text if text.endswith('\n') else text + '\n')
+    except OSError as e:
+        return jsonify({'error': str(e)}), 500
+    git = _raw_json_git_status()
+    return jsonify({'ok': True, 'git_status': 'unknown' if git is None else git.get(name, 'clean')})
 
 
 # ── Config file generator ─────────────────────────────────────────────────────
-def _find_prev_deployment(glider, exclude_dep):
-    """Return the most recent config-dir deployment name for `glider`, or None."""
-    glider_dir = os.path.join(REPO_DIR, 'glider_config_files_json', glider)
-    if not os.path.isdir(glider_dir):
-        return None
-    deps = sorted([
-        d for d in os.listdir(glider_dir)
-        if d.startswith(glider + '-') and d != exclude_dep
-        and os.path.isdir(os.path.join(glider_dir, d))
-    ], reverse=True)
-    return deps[0] if deps else None
+@app.route('/api/deployment/<dep>/metadata/generate-defaults', methods=['GET'])
+def generate_defaults(dep):
+    """Mission fields already in <dep>'s own config, used to pre-fill Generate Config
+    when re-generating an existing deployment ({} when it has none yet)."""
+    if not _valid_deployment_name(dep):
+        return jsonify({'error': 'Invalid deployment name'}), 400
+    return jsonify({'fields': _existing_mission_fields(dep)})
 
 
-@app.route('/api/deployment/<dep>/metadata/prev-dep', methods=['GET'])
-def get_prev_dep(dep):
-    glider = dep.split('-')[0]
-    return jsonify({'prev_dep': _find_prev_deployment(glider, dep)})
+def _existing_mission_fields(dep_name):
+    """Non-blank mission fields from <dep>/science_profile (deployment.json's
+    global_attributes block wins over global_attributes.json, as in gncutils)."""
+    prof = os.path.join(REPO_DIR, 'glider_config_files_json', dep_name.split('-')[0],
+                        dep_name, 'science_profile')
+    out = {}
+    for fname, pick in (('global_attributes.json', lambda o: o),
+                        ('deployment.json', lambda o: o.get('global_attributes') or {})):
+        try:
+            with open(os.path.join(prof, fname), encoding='utf-8-sig') as f:
+                block = pick(json.load(f))
+        except Exception:
+            continue
+        for k in _MISSION_KEYS:
+            if isinstance(block, dict) and not _is_blank(block.get(k)):
+                out[k] = str(block[k]).strip()
+    return out
 
 
 def _normalize_erddap_url(url):
@@ -1689,9 +1908,8 @@ def erddap_fetch():
         return jsonify({'error': 'URL must start with http:// or https://'}), 400
     url = _normalize_erddap_url(url)
     try:
-        ctx = ssl.create_default_context()
         req = _urlreq.Request(url, headers={'Accept': 'application/json'})
-        with _urlreq.urlopen(req, timeout=15, context=ctx) as resp:
+        with _urlreq.urlopen(req, timeout=15, context=_ssl_ctx()) as resp:
             raw = resp.read().decode('utf-8')
         data = json.loads(raw)
     except Exception as e:
@@ -1794,8 +2012,8 @@ def _config_platform_ok(dep_name):
 
 def _find_base_deployment(glider, exclude_dep):
     """Most recent config deployment of `glider` whose platform block is filled in,
-    or None. Used as the GA/deployment.json base so blank template values never
-    get copied forward."""
+    or None. Generate Config uses it as the platform-block source when ERDDAP isn't
+    used — same glider only, so another glider's serial/WMO can never be copied."""
     glider_dir = os.path.join(REPO_DIR, 'glider_config_files_json', glider)
     if not os.path.isdir(glider_dir):
         return None
@@ -1846,33 +2064,41 @@ def _erddap_instruments(rows):
 @app.route('/api/deployment/<dep>/metadata/generate', methods=['POST'])
 def generate_metadata_files(dep):
     """
-    Generate global_attributes.json and deployment.json for science_profile and
-    science_trajectory, then copy all other JSON files from copy_from deployment.
+    Write global_attributes.json + deployment.json (and optionally instruments.json /
+    sensor_defs.json) for the selected config folders of <dep>.
+
+    Where each part comes from:
+      - standard fields   → the UVI config template (Settings → Config Template), same
+                            for every glider; never from another deployment's config
+      - mission fields    → the form (typed or fetched from ERDDAP); a blank field keeps
+                            the value <dep>'s own config already has, if any
+      - platform block    → ERDDAP when given, else <dep>'s own config, else the newest
+                            config of the SAME glider with a filled-in platform block
+      - instruments.json  → ERDDAP when given, else copied from copy_from
+      - sensor_defs.json  → copied from copy_from (any glider)
     """
+    if not _valid_deployment_name(dep):
+        return jsonify({'error': f'Invalid deployment name: {dep}'}), 400
     data   = request.json or {}
     glider = dep.split('-')[0]
 
-    user_fields = {k: data.get(k, '').strip() for k in [
-        'summary', 'comment', 'project', 'program',
-        'acknowledgment', 'contributor_name', 'contributor_role', 'sea_name',
-    ]}
-    # copy_from: deployment whose sensor_defs/instruments files are copied. Empty
-    # ("— none —") means copy nothing. The GA/deployment.json *base* still falls back
-    # to the previous deployment so those two files are built the same way as before.
-    copy_from    = data.get('copy_from', '').strip()
-    subdirs_req  = data.get('subdirs', [])   # list of subdir names; empty = all three
-    # GA/deployment.json base: copy_from if its platform block is filled in, else the
-    # newest same-glider config that is; only then the old fallbacks (which may be blank).
-    if copy_from and _config_platform_ok(copy_from):
-        base_from = copy_from
-    else:
-        base_from = (_find_base_deployment(glider, dep) or copy_from
-                     or _find_prev_deployment(glider, dep))
+    user_fields = {k: str(data.get(k) or '').strip() for k in _MISSION_KEYS}
+    existing    = _existing_mission_fields(dep)
+    for k in _MISSION_KEYS:
+        if not user_fields[k] and existing.get(k):
+            user_fields[k] = existing[k]
 
-    # platform: optional dict from ERDDAP's `platform` variable; replaces the base
-    # deployment.json "platform" block. erddap_global: optional ERDDAP NC_GLOBAL
-    # wmo_id / wmo_platform_code / gts_ingest, written into deployment.json's
-    # global_attributes block (gncutils merges that block over global_attributes.json).
+    copy_from = str(data.get('copy_from') or '').strip()
+    if copy_from and (not _valid_deployment_name(copy_from) or copy_from == dep):
+        return jsonify({'error': f'Invalid "copy from" deployment: {copy_from}'}), 400
+    subdirs_req = data.get('subdirs') or []   # empty = all three
+    if not isinstance(subdirs_req, list):
+        return jsonify({'error': 'subdirs must be a list'}), 400
+
+    # platform: optional dict from ERDDAP's `platform` variable. erddap_global: optional
+    # ERDDAP NC_GLOBAL wmo_id / wmo_platform_code / gts_ingest, written into
+    # deployment.json's global_attributes block (gncutils merges that block over
+    # global_attributes.json).
     platform_in = data.get('platform')
     if platform_in is not None and (not isinstance(platform_in, dict) or not platform_in
                                     or not all(isinstance(k, str) for k in platform_in)):
@@ -1895,183 +2121,129 @@ def generate_metadata_files(dep):
             return jsonify({'error': 'instruments must be a non-empty list of '
                                      '{nc_var_name: "instrument_*", type, attrs}'}), 400
 
-    # Load base global_attributes + deployment from previous dep or raw_json
-    raw_dir = os.path.join(REPO_DIR, 'glider_config_files_json', 'raw_json')
-    base_ga  = None
-    base_dep = None
-    if base_from:
-        src_prof = os.path.join(REPO_DIR, 'glider_config_files_json',
-                                base_from.split('-')[0], base_from, 'science_profile')
-        for fname, target in [('global_attributes.json', 'ga'), ('deployment.json', 'dep')]:
-            fpath = os.path.join(src_prof, fname)
-            if os.path.isfile(fpath):
-                try:
-                    with open(fpath, encoding='utf-8-sig') as f:
-                        obj = json.load(f)
-                    if target == 'ga':
-                        base_ga = obj
-                    else:
-                        base_dep = obj
-                except Exception:
-                    pass
+    tmpl, err = _load_config_template()
+    if err:
+        return jsonify({'error': err}), 409
 
-    if base_ga is None:
-        with open(os.path.join(raw_dir, 'global_attributes.json'), encoding='utf-8-sig') as f:
-            base_ga = json.load(f)
-    if base_dep is None:
-        with open(os.path.join(raw_dir, 'deployment.json'), encoding='utf-8-sig') as f:
-            base_dep = json.load(f)
+    # Platform block source (same glider only — never another glider's serial/WMO).
+    plat_src = dep if _config_platform_ok(dep) else _find_base_deployment(glider, dep)
+    if platform_in is None and not plat_src:
+        return jsonify({'error': f'No {glider} config with a filled-in platform block to copy '
+                                 'it from. Fetch the platform from ERDDAP instead.'}), 400
+    src_dep = {}
+    if plat_src:
+        try:
+            with open(os.path.join(REPO_DIR, 'glider_config_files_json', glider, plat_src,
+                                   'science_profile', 'deployment.json'),
+                      encoding='utf-8-sig') as f:
+                src_dep = json.load(f)
+        except Exception:
+            src_dep = {}
+    src_plat = src_dep.get('platform') if isinstance(src_dep.get('platform'), dict) else {}
+    src_ga   = src_dep.get('global_attributes') if isinstance(src_dep.get('global_attributes'), dict) else {}
+
+    # Keep the source's filled-in platform keys ERDDAP doesn't have; drop blank leftovers.
+    plat = {k: v for k, v in src_plat.items() if not _is_blank(v)}
+    if platform_in is not None:
+        plat.update(platform_in)
 
     now_iso = datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
 
-    # Build global_attributes.json
-    ga = dict(base_ga)
+    # global_attributes.json: computed placeholders + template + mission + per-deployment
+    ga = {k: '' for k in _COMPUTED_GA_KEYS}
+    ga.update(tmpl['global_attributes'])
+    ga.update({k: user_fields[k] for k in _MISSION_KEYS})
     ga['id'] = dep
-    for k, v in user_fields.items():
-        if v:
-            ga[k] = v
-    ga['date_created']           = now_iso
-    ga['date_issued']            = now_iso
-    ga['date_modified']          = now_iso
-    ga['date_metadata_modified'] = now_iso
+    for k in ('date_created', 'date_issued', 'date_modified', 'date_metadata_modified'):
+        ga[k] = now_iso
 
-    # Load previous mission GA once — used for static field defaults + vertical units
-    _prev_dep  = _find_prev_deployment(glider, dep)
-    _prev_ga   = {}
-    if _prev_dep:
-        _prev_glider  = _prev_dep.split('-')[0]
-        _prev_ga_path = os.path.join(REPO_DIR, 'glider_config_files_json',
-                                     _prev_glider, _prev_dep, 'science_profile', 'global_attributes.json')
-        if os.path.isfile(_prev_ga_path):
-            try:
-                with open(_prev_ga_path, encoding='utf-8-sig') as f:
-                    _prev_ga = json.load(f)
-            except Exception:
-                pass
-
-    _CREATOR_PUBLISHER_KEYS = [
-        'creator_name', 'creator_email', 'creator_institution',
-        'creator_type', 'creator_url', 'publisher_email', 'publisher_institution',
-    ]
-    _settings = _load_generator_settings()
-    if _settings.get('active'):
-        # Preset active: use saved static_fields
-        for k in _CREATOR_PUBLISHER_KEYS:
-            v = _settings.get('static_fields', {}).get(k, '').strip()
-            if v:
-                ga[k] = v
-    else:
-        # No preset: pull from previous mission
-        for k in _CREATOR_PUBLISHER_KEYS:
-            if _prev_ga.get(k):
-                ga[k] = _prev_ga[k]
-
-    # geospatial_vertical_units always from previous mission; fallback to EPSG:5831
-    ga['geospatial_vertical_units'] = _prev_ga.get('geospatial_vertical_units') or 'EPSG:5831'
-
-    # Build deployment.json (preserve platform block; update global_attributes subset)
-    deployment = dict(base_dep)
-    deployment['glider']          = glider
-    deployment['trajectory_name'] = dep
-    ga_sub = dict(deployment.get('global_attributes', {}))
+    # deployment.json "global_attributes" block
+    ga_sub = dict(tmpl['deployment_global_attributes'])
     ga_sub['deployment'] = dep
-    _mission_keys = ['comment', 'contributor_name', 'contributor_role',
-                     'acknowledgment', 'summary', 'project', 'program', 'sea_name']
-    for k in _mission_keys:
-        if user_fields.get(k):
+    for k in _MISSION_KEYS:
+        if user_fields[k]:
             ga_sub[k] = user_fields[k]
+    for k in ('wmo_id', 'wmo_platform_code', 'gts_ingest'):   # glider identity from source
+        if not _is_blank(src_ga.get(k)):
+            ga_sub[k] = str(src_ga[k]).strip()
     if platform_in is not None:
-        base_plat = deployment.get('platform') if isinstance(deployment.get('platform'), dict) else {}
-        # Keep filled-in base keys ERDDAP doesn't have; drop blank template leftovers.
-        plat = {k: v for k, v in base_plat.items() if not _is_blank(v)}
-        plat.update(platform_in)
-        deployment['platform'] = plat
         for k in ('wmo_id', 'wmo_platform_code'):
             if k not in erddap_global and not _is_blank(platform_in.get(k)):
                 erddap_global[k] = str(platform_in[k]).strip()
-        if _is_blank(ga_sub.get('institution_name')) and not _is_blank(platform_in.get('owner')):
-            ga_sub['institution_name'] = platform_in['owner']
     ga_sub.update(erddap_global)
-    deployment['global_attributes'] = ga_sub
+    if _is_blank(ga_sub.get('institution_name')) and not _is_blank(plat.get('owner')):
+        ga_sub['institution_name'] = plat['owner']
+
+    deployment = {'glider': glider, 'trajectory_name': dep,
+                  'global_attributes': ga_sub, 'platform': plat}
 
     config_dir = os.path.join(REPO_DIR, 'glider_config_files_json', glider, dep)
-    # (subdir, cdm_data_type override or None to keep base value)
-    _all_subdirs = [
-        ('science_profile',    None),
-        ('science_trajectory', 'Trajectory'),
-        ('trajectory_flight',  'Trajectory'),
-    ]
-    subdirs = [(s, c) for s, c in _all_subdirs
-               if not subdirs_req or s in subdirs_req]
-    written    = []
-    errors     = []
+    subdirs  = [(s, a) for s, a in _FOLDER_TYPE_ATTRS.items() if not subdirs_req or s in subdirs_req]
+    written  = []
+    errors   = []
+    warnings = []
 
-    for subdir, cdm_override in subdirs:
+    copy_src_root = (os.path.join(REPO_DIR, 'glider_config_files_json',
+                                  copy_from.split('-')[0], copy_from) if copy_from else None)
+
+    for subdir, type_attrs in subdirs:
         dst_dir = os.path.join(config_dir, subdir)
         os.makedirs(dst_dir, exist_ok=True)
-        ga_out  = dict(ga)
-        dep_out = dict(deployment)
-        if cdm_override:
-            ga_out['cdm_data_type'] = cdm_override
+        ga_out  = dict(ga, **type_attrs)
+        dep_ga  = dict(deployment['global_attributes'], cdm_data_type=type_attrs['cdm_data_type'])
+        if subdir != 'science_profile':
             # trajectory files are pure Trajectory — no profile-specific attributes
             ga_out.pop('cdm_profile_variables', None)
-            dep_ga = dict(dep_out.get('global_attributes', {}))
-            dep_ga['cdm_data_type'] = cdm_override
             dep_ga.pop('cdm_profile_variables', None)
-            dep_out = dict(dep_out)
-            dep_out['global_attributes'] = dep_ga
-        # Keep the platform variable's "instruments" list in step with the
-        # instruments.json this folder ends up with (ERDDAP list, else copy_from's).
+        dep_out = dict(deployment, global_attributes=dep_ga)
+        # Keep platform.instruments in step with the instruments.json this folder ends
+        # up with: ERDDAP list, else copy_from's, else the one already in the folder.
         inst_names = None
         if instruments is not None:
             inst_names = [i['nc_var_name'] for i in instruments]
-        elif copy_from:
-            src_inst = os.path.join(REPO_DIR, 'glider_config_files_json', copy_from.split('-')[0],
-                                    copy_from, subdir, 'instruments.json')
+        else:
+            for src in ([os.path.join(copy_src_root, subdir, 'instruments.json')] if copy_src_root else []) \
+                    + [os.path.join(dst_dir, 'instruments.json')]:
+                try:
+                    with open(src, encoding='utf-8-sig') as f:
+                        inst_names = [i['nc_var_name'] for i in json.load(f)
+                                      if isinstance(i, dict) and i.get('nc_var_name')]
+                    break
+                except Exception:
+                    continue
+        if inst_names:
+            dep_out['platform'] = dict(dep_out['platform'], instruments=','.join(inst_names))
+        for fname, obj, sort in [('global_attributes.json', ga_out, True),
+                                 ('deployment.json', dep_out, False)]:
             try:
-                with open(src_inst, encoding='utf-8-sig') as f:
-                    inst_names = [i['nc_var_name'] for i in json.load(f)
-                                  if isinstance(i, dict) and i.get('nc_var_name')]
-            except Exception:
-                inst_names = None
-        if inst_names and isinstance(dep_out.get('platform'), dict):
-            dep_out = dict(dep_out, platform=dict(dep_out['platform'],
-                                                  instruments=','.join(inst_names)))
-        for fname, obj in [('global_attributes.json', ga_out), ('deployment.json', dep_out)]:
-            fpath = os.path.join(dst_dir, fname)
-            try:
-                with open(fpath, 'w', encoding='utf-8') as f:
-                    json.dump(obj, f, indent=4)
+                with open(os.path.join(dst_dir, fname), 'w', encoding='utf-8') as f:
+                    json.dump(obj, f, indent=4, sort_keys=sort, ensure_ascii=False)
                 written.append(os.path.join(subdir, fname))
             except OSError as e:
                 errors.append(str(e))
 
     # Copy sensor_defs (and instruments.json unless given above) from copy_from —
     # only into the folders that were selected.
-    warnings   = []
     skip_names = {'global_attributes.json', 'deployment.json'}
     if instruments is not None:
         skip_names.add('instruments.json')
     if copy_from:
-        src_root = os.path.join(REPO_DIR, 'glider_config_files_json',
-                                copy_from.split('-')[0], copy_from)
+        copied_inst = False
         for subdir, _ in subdirs:
-            src_dir = os.path.join(src_root, subdir)
-            files = [f for f in sorted(glob.glob(os.path.join(src_dir, '*.json')))
-                     if os.path.basename(f) not in skip_names]
-            if not files:
-                missing = 'sensor_defs.json' + ('' if instruments is not None
-                                                else ' and instruments.json')
-                warnings.append(f'{copy_from} has no {subdir}/ files to copy, so {subdir}/'
-                                f'{missing} still need to be added.')
-                continue
-            for f in files:
+            src_dir = os.path.join(copy_src_root, subdir)
+            for f in sorted(glob.glob(os.path.join(src_dir, '*.json'))):
+                if os.path.basename(f) in skip_names:
+                    continue
                 rel = os.path.join(subdir, os.path.basename(f))
                 try:
                     shutil.copy2(f, os.path.join(config_dir, rel))
                     written.append(rel)
+                    copied_inst |= os.path.basename(f) == 'instruments.json'
                 except OSError as e:
                     errors.append(str(e))
+        if copied_inst and copy_from.split('-')[0] != glider:
+            warnings.append(f'instruments.json was copied from {copy_from} (a different glider) '
+                            '— check the sensor serial numbers and calibration dates.')
 
     # Write instruments.json from the supplied list (ERDDAP)
     if instruments is not None:
@@ -2079,12 +2251,21 @@ def generate_metadata_files(dep):
             rel = os.path.join(subdir, 'instruments.json')
             try:
                 with open(os.path.join(config_dir, rel), 'w', encoding='utf-8') as f:
-                    json.dump(instruments, f, indent=4)
+                    json.dump(instruments, f, indent=4, ensure_ascii=False)
                 written.append(rel)
             except OSError as e:
                 errors.append(str(e))
 
-    return jsonify({'ok': True, 'written': written, 'errors': errors, 'warnings': warnings})
+    # Every selected folder needs both files before its stage can run.
+    for subdir, _ in subdirs:
+        missing = [n for n in ('sensor_defs.json', 'instruments.json')
+                   if not os.path.isfile(os.path.join(config_dir, subdir, n))]
+        if missing:
+            warnings.append(f'{subdir}/ has no {" or ".join(missing)} yet — choose a "copy from" '
+                            'deployment (or use Build/Copy Sensor Defs) before running its stage.')
+
+    return jsonify({'ok': True, 'written': written, 'errors': errors, 'warnings': warnings,
+                    'platform_source': 'ERDDAP' if platform_in is not None else plat_src})
 
 
 # ── Sensor Sets ───────────────────────────────────────────────────────────────
@@ -3994,10 +4175,21 @@ _OAUTH_PENDING     = {}   # state -> {verifier}
 
 
 def _ssl_ctx():
+    """System (Windows store) trust plus certifi's CA bundle when installed. Python only
+    sees roots already in the Windows store — it can't fetch missing ones on demand the
+    way Windows does — so on some machines (e.g. the Home_Comp laptop) HTTPS to Rutgers'
+    ERDDAP failed CERTIFICATE_VERIFY_FAILED while curl/browsers worked. Adding certifi
+    only adds trusted roots; nothing that verified before stops verifying."""
     try:
-        return ssl.create_default_context()
+        ctx = ssl.create_default_context()
     except Exception:
         return None
+    try:
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+    except Exception:
+        pass
+    return ctx
 
 
 def _http(url, method='GET', data=None, headers=None):

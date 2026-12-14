@@ -3126,17 +3126,18 @@ async function showGenerateConfigModal (dep) {
   const sameDeps = allDeps.filter(d => d.startsWith(glider + '-')).sort().reverse()
   const prevDep  = sameDeps[0] || null
 
-  let gcSettings = { presets: [], active: null, static_fields: {} }
+  // Standard fields always come from the UVI config template (Settings → Config Template).
+  let templateError = null
   try {
-    const r = await apiFetch('/api/settings/generator')
-    if (r && r.ok !== false) gcSettings = r
-  } catch (_) {}
-  let hasPrevConfigDep = false
+    const r = await apiFetch('/api/settings/config-template')
+    templateError = r.error || null
+  } catch (e) { templateError = e.message }
+  // Re-generating an existing deployment: start from the mission fields it already has.
+  let existingFields = {}
   try {
-    const r = await apiFetch(`/api/deployment/${encodeURIComponent(dep)}/metadata/prev-dep`)
-    hasPrevConfigDep = !!r.prev_dep
+    const r = await apiFetch(`/api/deployment/${encodeURIComponent(dep)}/metadata/generate-defaults`)
+    existingFields = r.fields || {}
   } catch (_) {}
-  const noStaticSource = !hasPrevConfigDep && !gcSettings.active
 
   const statusEl = h('div', { class: 'modal-status' })
 
@@ -3164,12 +3165,16 @@ async function showGenerateConfigModal (dep) {
     Object.entries(vals).forEach(([k, v]) => {
       if (!fields[k] || !v) return
       if (fields[k].tagName === 'SELECT') {
+        if (!Array.from(fields[k].options).some(o => o.value === v)) {
+          fields[k].appendChild(h('option', { value: v }, v))
+        }
         Array.from(fields[k].options).forEach(o => { o.selected = o.value === v })
       } else {
         fields[k].value = v
       }
     })
   }
+  setFields(existingFields)
 
   // Instruments from ERDDAP: when used, instruments.json is written from this list
   // instead of being copied from the "copy from" deployment.
@@ -3218,7 +3223,7 @@ async function showGenerateConfigModal (dep) {
   const platWrap = h('div', {},
     h('div', { style: 'font-size:12px;color:#8a9bac' },
       'Fetch from ERDDAP to fill deployment.json\'s platform block (serial number, WMO ID, model…). ' +
-      'Otherwise it is copied from the most recent complete config of this glider.'))
+      'Otherwise it is kept from this deployment\'s config, or copied from the most recent complete config of this glider (never another glider).'))
 
   function renderPlatform (plat, glob) {
     erddapPlatform = plat && Object.keys(plat).length ? plat : null
@@ -3228,7 +3233,7 @@ async function showGenerateConfigModal (dep) {
     if (!erddapPlatform) {
       useErddapPlat.checked = false
       platWrap.appendChild(h('div', { style: 'font-size:12px;color:#e6a23c' },
-        'No platform variable in this ERDDAP dataset — the platform block will be copied from the most recent complete config of this glider.'))
+        'No platform variable in this ERDDAP dataset — the platform block will be kept from this deployment\'s config, or copied from the most recent complete config of this glider.'))
       return
     }
     useErddapPlat.checked = true
@@ -3304,6 +3309,7 @@ async function showGenerateConfigModal (dep) {
     copyFromSel.appendChild(h('option', { value: d }, d)))
 
   const generateBtn = h('button', { class: 'btn-primary' }, 'Generate')
+  generateBtn.disabled = !!templateError   // property, not h(): setAttribute('disabled', false) still disables
   generateBtn.onclick = async () => {
     statusEl.textContent = ''
     const subdirs = subdirChecks.filter(({ cb }) => cb.checked).map(({ cb }) => cb.value)
@@ -3366,14 +3372,17 @@ async function showGenerateConfigModal (dep) {
         h('h2', {}, 'Generate Config Files'),
         h('button', { class: 'modal-close', onclick: closeModal }, '×')),
       h('div', { class: 'modal-body' },
-        noStaticSource ? h('div', {
-          style: 'background:#4a3800;border:1px solid #8a6500;border-radius:6px;padding:10px 14px;margin-bottom:12px;font-size:13px;color:#ffd888;line-height:1.5'
+        templateError ? h('div', {
+          style: 'background:#4a1a1a;border:1px solid #8a3030;border-radius:6px;padding:10px 14px;margin-bottom:12px;font-size:13px;color:#ffc8c8;line-height:1.5'
         },
-          h('div', { style: 'font-weight:600;margin-bottom:4px' }, '⚠ Creator / publisher fields not configured'),
-          h('div', {}, 'No previous deployment found and no preset is active. These fields will fall back to default values. Go to Settings → Metadata Static Fields to enter your organization\'s info and save a preset.'),
+          h('div', { style: 'font-weight:600;margin-bottom:4px' }, '⚠ Config template unavailable'),
+          h('div', {}, templateError),
           h('button', { class: 'btn-secondary btn-sm', style: 'margin-top:8px',
             onclick: () => { closeModal(); navigate('settings') } }, 'Go to Settings')
         ) : null,
+        Object.keys(existingFields).length ? h('div', { style: 'font-size:12px;color:#8a9bac;margin-bottom:8px' },
+          'This deployment already has a config — its mission fields are filled in below. ' +
+          'A field left blank keeps its current value.') : null,
         h('div', { class: 'form-group' },
           h('label', { class: 'form-label' }, 'Generate for'),
           h('div', {}, ...subdirChecks.map(({ el }) => el))),
@@ -3382,7 +3391,7 @@ async function showGenerateConfigModal (dep) {
           h('label', { class: 'form-label' }, 'ERDDAP metadata URL'),
           h('div', { style: 'display:flex;gap:6px;align-items:center' }, erddapInput, fetchBtn),
           h('div', { style: 'font-size:11px;color:#8a9bac;margin-top:4px' },
-            'Paste any ERDDAP URL. Fetch populates the fields below. Creator, publisher, and vertical units are set automatically — configure them in Settings.')),
+            'Paste any ERDDAP URL. Fetch populates the fields below. All other fields (institution, links, creator, publisher, conventions…) come from Settings → Config Template.')),
         sep.cloneNode(),
         ...fieldRows,
         sep.cloneNode(),
@@ -6670,15 +6679,23 @@ async function renderAdcp () {
 }
 
 /* ── Settings page ───────────────────────────────────────────────────────────*/
-const _SF_META = [
-  { key: 'creator_name',          label: 'Creator name' },
-  { key: 'creator_email',         label: 'Creator email' },
-  { key: 'creator_institution',   label: 'Creator institution' },
-  { key: 'creator_type',          label: 'Creator type' },
-  { key: 'creator_url',           label: 'Creator URL' },
-  { key: 'publisher_email',       label: 'Publisher email' },
-  { key: 'publisher_institution', label: 'Publisher institution' },
+// Config Template: the UVI-wide standard metadata used by Generate Config for every
+// glider (raw_json/uvi_config_template.json). Mission fields (summary, contributors…)
+// are NOT here — they're per-deployment, in the Generate Config window.
+const _TEMPLATE_GROUPS = [
+  { title: 'Identity & links', keys: ['institution', 'naming_authority', 'infoUrl', 'references', 'metadata_link'] },
+  { title: 'Creator & publisher', keys: ['creator_name', 'creator_email', 'creator_institution', 'creator_type',
+    'creator_url', 'publisher_email', 'publisher_institution'] },
+  { title: 'Standards & vocabularies', keys: ['Conventions', 'license', 'keywords', 'keywords_vocabulary',
+    'standard_name_vocabulary', 'instrument', 'instrument_vocabulary', 'platform', 'platform_type',
+    'platform_vocabulary', 'ncei_template_version', 'processing_level', 'product_version'] },
+  { title: 'Data structure & coordinates', keys: ['cdm_profile_variables',
+    'cdm_trajectory_variables', 'geospatial_bounds_crs', 'geospatial_bounds_vertical_crs',
+    'geospatial_lat_resolution', 'geospatial_lat_units', 'geospatial_lon_resolution', 'geospatial_lon_units',
+    'geospatial_vertical_positive', 'geospatial_vertical_units'] },
 ]
+const _TEMPLATE_LONG_KEYS = new Set(['license', 'keywords', 'processing_level', 'infoUrl', 'references',
+  'publisher_email', 'institution'])
 
 async function renderSettings () {
   const page = document.getElementById('page-settings')
@@ -6693,124 +6710,307 @@ async function renderSettings () {
   const body = h('div', { class: 'page-body' })
   page.appendChild(body)
 
-  // Load settings
-  let gcSettings = { presets: [], active: null, static_fields: {} }
-  try {
-    const r = await apiFetch('/api/settings/generator')
-    if (r.ok !== false) gcSettings = r
-  } catch (_) {}
+  const section = h('div', { class: 'settings-section' })
+  body.appendChild(section)
+  section.appendChild(h('h2', { class: 'settings-section-title' }, 'Config Template'))
+  section.appendChild(h('p', { class: 'settings-section-desc' },
+    'Standard metadata that Generate Config writes into every new config, for every glider. ' +
+    'Mission-specific fields (summary, comment, contributors…) are entered per deployment in the ' +
+    'Generate Config window; the platform block and instruments come from ERDDAP. ' +
+    'Not listed because they are set automatically: cdm_data_type and featureType (by folder type), ' +
+    'title, geospatial bounds, time coverage and history (by gncutils). ' +
+    'Saving changes only affects configs generated afterwards.'))
 
-  // ── Static Fields section ──────────────────────────────────────────────────
-  const sfSection = h('div', { class: 'settings-section' })
-  body.appendChild(sfSection)
-  sfSection.appendChild(h('h2', { class: 'settings-section-title' }, 'Metadata Static Fields'))
-  sfSection.appendChild(h('p', { class: 'settings-section-desc' },
-    'Creator and publisher values to use when generating config files. When no preset is active these are pulled automatically from the most recent same-glider deployment. ' +
-    'Geospatial vertical units are always pulled from the previous deployment.'))
+  // Template files viewer (same split view as the Metadata page)
+  const filesSection = h('div', { class: 'settings-section settings-section-wide' })
+  filesSection.appendChild(h('h2', { class: 'settings-section-title' }, 'Template files'))
+  filesSection.appendChild(h('p', { class: 'settings-section-desc' },
+    'The JSON files in glider_config_files_json/raw_json/. They are tracked in git, so changes made ' +
+    'here need to be committed and pushed before the other machines see them.'))
 
-  renderStaticFieldsEditor(sfSection, gcSettings)
+  let data
+  try { data = await apiFetch('/api/settings/config-template') } catch (e) {
+    section.appendChild(h('div', { class: 'tmpl-banner tmpl-banner-err' }, 'Could not load the template: ' + e.message))
+  }
+  if (data) renderTemplateEditor(section, data)
+  body.appendChild(filesSection)
+  await renderTemplateFiles(filesSection)
 }
 
-function renderStaticFieldsEditor (container, gcSettings) {
-  const existing = container.querySelector('.sf-editor')
-  if (existing) existing.remove()
+// Re-render hook so the form and the file viewer stay in sync after either saves.
+let _refreshTemplateFiles = null
 
-  const wrap = h('div', { class: 'sf-editor' })
+async function renderTemplateFiles (container, selectName) {
+  container.querySelector('.tmpl-files')?.remove()
+  const holder = h('div', { class: 'tmpl-files' })
+  container.appendChild(holder)
+  _refreshTemplateFiles = (name) => renderTemplateFiles(container, name)
+
+  let list
+  try { list = await apiFetch('/api/settings/template-files') } catch (e) {
+    holder.appendChild(h('div', { class: 'tmpl-banner tmpl-banner-err' }, 'Could not list template files: ' + e.message))
+    return
+  }
+
+  const fileList = h('div', { class: 'meta-file-list', style: 'width:260px' })
+  const content  = h('div', { class: 'meta-content' })
+  holder.appendChild(h('div', { class: 'meta-grid tmpl-files-grid' }, fileList,
+    h('div', { class: 'meta-resize-handle', style: 'cursor:default' }), content))
+
+  const used  = list.files.filter(f => f.role)
+  const other = list.files.filter(f => !f.role)
+  const items = []
+  ;[['Used by the app', used], ['Reference only — not used by the app', other]].forEach(([label, files]) => {
+    fileList.appendChild(h('div', { class: 'meta-section-header' }, h('span', {}, label)))
+    if (!files.length) fileList.appendChild(h('div', { class: 'meta-file-empty' }, 'None'))
+    files.forEach(f => {
+      const badge = { changed: 'changed', untracked: 'new' }[f.git_status]
+      const el = h('div', { class: 'meta-file-item', title: f.role || 'Reference copy from the Rutgers/gncutils originals' },
+        h('span', { class: 'meta-file-name' }, f.name),
+        badge ? h('span', { class: 'tmpl-git-badge', title: 'Not yet committed/pushed from this machine' }, badge) : null)
+      el.addEventListener('click', () => select(f))
+      fileList.appendChild(el)
+      items.push([f, el])
+    })
+  })
+
+  async function select (f) {
+    items.forEach(([g, el]) => el.classList.toggle('active', g === f))
+    content.innerHTML = ''
+    let r
+    try { r = await apiFetch(`/api/settings/template-files/${encodeURIComponent(f.name)}`) } catch (e) {
+      content.appendChild(h('div', { class: 'meta-broken-banner' }, 'Could not read file: ' + e.message))
+      return
+    }
+    if (r.error) {   // unparseable: straight to the raw editor so it can be repaired
+      editFile(f, r.raw)
+      content.prepend(h('div', { class: 'meta-broken-banner' },
+        h('strong', {}, 'Invalid JSON — '), r.error, h('br'), 'Fix the syntax below and Save to repair this file.'))
+      return
+    }
+    viewFile(f, r.content)
+  }
+
+  function header (f) {
+    return h('div', { class: 'tmpl-file-head' },
+      h('div', { class: 'tmpl-file-name' }, f.name),
+      h('div', { class: 'tmpl-file-role' }, f.role || 'Reference copy — not read by the app.'))
+  }
+
+  function viewFile (f, obj) {
+    content.innerHTML = ''
+    const text = JSON.stringify(obj, null, 2)
+    content.appendChild(h('div', { class: 'meta-edit-bar' }, header(f),
+      h('button', { class: 'btn-primary', onclick: () => editFile(f, text, obj) }, 'Edit')))
+    content.appendChild(h('pre', {}, text))
+  }
+
+  function editFile (f, text, obj) {
+    content.innerHTML = ''
+    const ta = h('textarea', { class: 'meta-editor', spellcheck: 'false' })
+    ta.value = text
+    const msg = h('div', { class: 'meta-editor-status' })
+    const saveBtn = h('button', { class: 'btn-success', onclick: async () => {
+      try { JSON.parse(ta.value) } catch (e) {
+        msg.textContent = 'Invalid JSON: ' + e.message; msg.style.color = '#e74c3c'; return
+      }
+      saveBtn.disabled = true; saveBtn.textContent = 'Saving…'; msg.textContent = ''
+      try {
+        await apiFetch(`/api/settings/template-files/${encodeURIComponent(f.name)}`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ content: ta.value }) })
+        // The form above edits the same uvi template file: rebuild the whole page.
+        if (f.name === 'uvi_config_template.json') { await renderSettings(); return }
+        await renderTemplateFiles(container, f.name)
+      } catch (e) {
+        msg.textContent = e.message; msg.style.color = '#e74c3c'
+        saveBtn.disabled = false; saveBtn.textContent = 'Save'
+      }
+    } }, 'Save')
+    const cancelBtn = h('button', { class: 'btn-secondary',
+      onclick: () => obj !== undefined ? viewFile(f, obj) : select(f) }, 'Cancel')
+    content.appendChild(header(f))
+    content.appendChild(h('div', { class: 'btn-row', style: 'margin:8px 0' }, saveBtn, cancelBtn, msg))
+    content.appendChild(ta)
+    ta.focus()
+  }
+
+  const first = list.files.find(f => f.name === (selectName || 'uvi_config_template.json'))
+    || used[0] || list.files[0]
+  if (first) select(first)
+}
+
+function renderTemplateEditor (container, data) {
+  container.querySelector('.tmpl-editor')?.remove()
+  const wrap = h('div', { class: 'tmpl-editor' })
   container.appendChild(wrap)
 
-  // ── Preset bar ────────────────────────────────────────────────────────────
-  const presetBar = h('div', { class: 'gc-preset-bar' })
-  wrap.appendChild(presetBar)
+  const empty = { global_attributes: {}, deployment_global_attributes: {} }
+  let saved   = data.template || empty
+  let working = JSON.parse(JSON.stringify(saved))
+  let rawMode = false
+  let dirty   = false
 
-  const presetSel = h('select', { class: 'form-input gc-preset-select' })
-  presetSel.appendChild(h('option', { value: '' }, '— no preset (use previous deployment) —'))
-  ;(gcSettings.presets || []).forEach(p => {
-    const opt = h('option', { value: p.name }, p.name)
-    if (p.name === gcSettings.active) opt.selected = true
-    presetSel.appendChild(opt)
-  })
+  // ── Status banner: file problems and whether this machine's copy is shared via git ──
+  const banner = h('div')
+  function renderBanner (gitStatus) {
+    banner.innerHTML = ''
+    if (data.error) {
+      banner.appendChild(h('div', { class: 'tmpl-banner tmpl-banner-err' },
+        data.error + ' Use "Load from deployment" below, then Save.'))
+    }
+    const msg = {
+      changed:   'Changed on this machine and not yet shared — commit and push it so the other machines get the same template.',
+      untracked: 'This template file is new on this machine and not in git yet — commit and push it so the other machines get it.',
+    }[gitStatus]
+    if (msg) banner.appendChild(h('div', { class: 'tmpl-banner tmpl-banner-warn' }, msg))
+  }
+  renderBanner(data.git_status)
+  wrap.appendChild(banner)
 
-  const loadBtn   = h('button', { class: 'btn-secondary btn-sm' }, 'Load')
-  const saveBtn   = h('button', { class: 'btn-primary btn-sm' },   'Save as preset…')
-  const deleteBtn = h('button', { class: 'btn-secondary btn-sm' }, 'Delete')
-  presetBar.append(
-    h('label', { class: 'form-label', style: 'margin:0;align-self:center' }, 'Preset'),
-    presetSel, loadBtn, saveBtn, deleteBtn)
+  // ── Toolbar ──────────────────────────────────────────────────────────────────
+  const depSel = h('select', { class: 'form-input', style: 'width:220px' })
+  depSel.appendChild(h('option', { value: '' }, '— choose a deployment —'))
+  Array.from(document.getElementById('dep-select').options)
+    .map(o => o.value).filter(Boolean).sort().reverse()
+    .forEach(d => depSel.appendChild(h('option', { value: d }, d)))
+  const loadBtn = h('button', { class: 'btn-secondary btn-sm' }, 'Load from deployment')
+  const rawBtn  = h('button', { class: 'btn-secondary btn-sm' }, 'Show raw JSON')
+  wrap.appendChild(h('div', { class: 'tmpl-toolbar' },
+    h('label', { class: 'form-label', style: 'margin:0' }, 'Start from'), depSel, loadBtn,
+    h('span', { style: 'flex:1' }), rawBtn))
 
-  // ── Field inputs ──────────────────────────────────────────────────────────
-  const sfFields = {}
-  const fieldsWrap = h('div', { class: 'sf-fields-wrap', style: 'margin-top:12px' })
+  const fieldsWrap = h('div', { class: 'tmpl-fields' })
   wrap.appendChild(fieldsWrap)
 
-  _SF_META.forEach(({ key, label }) => {
-    const input = h('input', { class: 'form-input', type: 'text',
-      value: (gcSettings.static_fields || {})[key] || '' })
-    sfFields[key] = input
-    fieldsWrap.appendChild(h('div', { class: 'form-group sf-form-group' },
-      h('label', { class: 'form-label' }, label), input))
+  const statusEl  = h('div', { class: 'gc-status' })
+  const saveBtn   = h('button', { class: 'btn-primary' }, 'Save template')
+  const revertBtn = h('button', { class: 'btn-secondary' }, 'Discard changes')
+  wrap.appendChild(h('div', { class: 'tmpl-footer' }, saveBtn, revertBtn, statusEl))
+
+  function setDirty (d) {
+    dirty = d
+    revertBtn.disabled = !d
+    statusEl.style.color = d ? '#b07a12' : '#3a8f5a'
+    statusEl.textContent = d ? 'Unsaved changes' : ''
+  }
+
+  function fieldRow (section, key) {
+    const val = working[section][key] ?? ''
+    const long = _TEMPLATE_LONG_KEYS.has(key) || val.length > 70
+    const input = long
+      ? h('textarea', { class: 'form-input', rows: 2, style: 'resize:vertical' })
+      : h('input', { class: 'form-input', type: 'text' })
+    input.value = val
+    input.addEventListener('input', () => { working[section][key] = input.value; setDirty(true) })
+    return h('div', { class: 'form-group sf-form-group' },
+      h('label', { class: 'form-label', title: key }, key), input)
+  }
+
+  function renderFields () {
+    fieldsWrap.innerHTML = ''
+    if (rawMode) {
+      // Same dark editor as the Metadata page's Edit view
+      const ta = h('textarea', { class: 'meta-editor tmpl-raw', rows: 28, spellcheck: 'false' })
+      ta.value = JSON.stringify(working, null, 4)
+      ta.addEventListener('input', () => {
+        setDirty(true)
+        try {
+          working = JSON.parse(ta.value)
+          ta.classList.remove('tmpl-raw-bad')
+        } catch (_) { ta.classList.add('tmpl-raw-bad') }
+      })
+      fieldsWrap.appendChild(h('div', { class: 'tmpl-raw-wrap' }, ta))
+      return
+    }
+    const ga = working.global_attributes || {}
+    const grouped = new Set()
+    _TEMPLATE_GROUPS.forEach(({ title, keys }) => {
+      const present = keys.filter(k => k in ga)
+      if (!present.length) return
+      present.forEach(k => grouped.add(k))
+      fieldsWrap.appendChild(h('h3', { class: 'tmpl-group-title' }, title))
+      present.forEach(k => fieldsWrap.appendChild(fieldRow('global_attributes', k)))
+    })
+    const other = Object.keys(ga).filter(k => !grouped.has(k)).sort()
+    if (other.length) {
+      fieldsWrap.appendChild(h('h3', { class: 'tmpl-group-title' }, 'Other'))
+      other.forEach(k => fieldsWrap.appendChild(fieldRow('global_attributes', k)))
+    }
+    const dga = working.deployment_global_attributes || {}
+    fieldsWrap.appendChild(h('h3', { class: 'tmpl-group-title' }, 'deployment.json "global_attributes" block'))
+    fieldsWrap.appendChild(h('p', { class: 'settings-section-desc', style: 'margin:0 0 8px' },
+      'gncutils applies these on top of global_attributes.json, so a field here overrides the same field above. ' +
+      'Keep each field in only one place (references is allowed above only).'))
+    Object.keys(dga).forEach(k => fieldsWrap.appendChild(fieldRow('deployment_global_attributes', k)))
+    if (!Object.keys(ga).length && !Object.keys(dga).length) {
+      fieldsWrap.appendChild(h('p', { class: 'settings-section-desc' },
+        'The template is empty. Choose a deployment above and click "Load from deployment".'))
+    }
+  }
+
+  rawBtn.addEventListener('click', () => {
+    if (rawMode && fieldsWrap.querySelector('.tmpl-raw-bad')) {
+      statusEl.style.color = '#c0392b'
+      statusEl.textContent = 'Fix the JSON before leaving raw mode.'
+      return
+    }
+    rawMode = !rawMode
+    rawBtn.textContent = rawMode ? 'Show fields' : 'Show raw JSON'
+    renderFields()
   })
 
-  const statusEl = h('div', { class: 'gc-status' })
-  const saveFieldsBtn = h('button', { class: 'btn-primary', style: 'margin-top:16px' }, 'Save')
-  fieldsWrap.appendChild(saveFieldsBtn)
-  fieldsWrap.appendChild(statusEl)
-
-  function currentFields () {
-    const sf = {}
-    _SF_META.forEach(({ key }) => { sf[key] = sfFields[key].value.trim() })
-    return sf
-  }
-
-  async function persist (patch) {
-    await apiFetch('/api/settings/generator', { method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...gcSettings, ...patch }) })
-    Object.assign(gcSettings, patch)
-  }
-
-  saveFieldsBtn.addEventListener('click', async () => {
+  loadBtn.addEventListener('click', async () => {
+    const dep = depSel.value
+    if (!dep) return
     try {
-      await persist({ static_fields: currentFields() })
-      statusEl.textContent = 'Saved.'
-      setTimeout(() => { statusEl.textContent = '' }, 2000)
-    } catch (e) { statusEl.textContent = 'Error: ' + e.message }
+      const r = await apiFetch(`/api/settings/config-template/from/${encodeURIComponent(dep)}`)
+      working = r.template
+      setDirty(true)
+      renderFields()
+      statusEl.textContent = `Loaded from ${dep} — review, then Save template.`
+    } catch (e) {
+      statusEl.style.color = '#c0392b'
+      statusEl.textContent = 'Load failed: ' + e.message
+    }
   })
 
-  loadBtn.addEventListener('click', () => {
-    const name = presetSel.value
-    if (!name) return
-    const preset = (gcSettings.presets || []).find(p => p.name === name)
-    if (!preset) return
-    _SF_META.forEach(({ key }) => { sfFields[key].value = (preset.static_fields || {})[key] || '' })
-    gcSettings.active = name
+  revertBtn.addEventListener('click', () => {
+    working = JSON.parse(JSON.stringify(saved))
+    setDirty(false)
+    renderFields()
   })
 
   saveBtn.addEventListener('click', async () => {
-    const name = prompt('Preset name:')
-    if (!name || !name.trim()) return
-    const trimmed = name.trim()
-    const sf = currentFields()
-    const newPreset = { name: trimmed, static_fields: sf }
-    const idx = (gcSettings.presets || []).findIndex(p => p.name === trimmed)
-    const presets = [...(gcSettings.presets || [])]
-    if (idx >= 0) presets[idx] = newPreset; else presets.push(newPreset)
+    if (rawMode && fieldsWrap.querySelector('.tmpl-raw-bad')) {
+      statusEl.style.color = '#c0392b'
+      statusEl.textContent = 'The raw JSON is not valid — fix it before saving.'
+      return
+    }
+    saveBtn.disabled = true
     try {
-      await persist({ presets, active: trimmed, static_fields: sf })
-      renderStaticFieldsEditor(container, gcSettings)
-    } catch (e) { statusEl.textContent = 'Error: ' + e.message }
+      const r = await apiFetch('/api/settings/config-template', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ template: working }),
+      })
+      saved = JSON.parse(JSON.stringify(working))
+      data.error = null
+      renderBanner(r.git_status)
+      setDirty(false)
+      if (_refreshTemplateFiles) _refreshTemplateFiles('uvi_config_template.json')
+      statusEl.textContent = 'Saved.'
+      setTimeout(() => { if (!dirty) statusEl.textContent = '' }, 2500)
+    } catch (e) {
+      statusEl.style.color = '#c0392b'
+      statusEl.textContent = 'Not saved: ' + e.message
+    } finally {
+      saveBtn.disabled = false
+    }
   })
 
-  deleteBtn.addEventListener('click', async () => {
-    const name = presetSel.value
-    if (!name) return
-    if (!confirm(`Delete preset "${name}"?`)) return
-    const presets = (gcSettings.presets || []).filter(p => p.name !== name)
-    const active  = gcSettings.active === name ? null : gcSettings.active
-    try {
-      await persist({ presets, active })
-      renderStaticFieldsEditor(container, gcSettings)
-    } catch (e) { statusEl.textContent = 'Error: ' + e.message }
-  })
+  setDirty(false)
+  renderFields()
 }
 
 /* ── Navigation ──────────────────────────────────────────────────────────────*/

@@ -289,6 +289,54 @@ GIL today, but don't add read-modify-write logic to them without adding locking.
 `_nc_read_surf`/`_nc_read_traj`) if `netCDF4` isn't importable — intentional resilience, but
 there's no user-visible indication of which (slower) path is active.
 
+## Generate Config & the UVI config template
+
+Per-deployment gncutils configs live in
+`glider_config_files_json/<glider>/<dep>/{science_profile,science_trajectory,trajectory_flight}/`
+(`global_attributes.json`, `deployment.json`, `instruments.json`, `sensor_defs.json`). The
+`uvi_*/` folders are **gitignored** (`glider_config_files_json/.gitignore`) — configs do not
+travel between machines via git; only `raw_json/` is tracked.
+
+**Generate Config** (Metadata page → `showGenerateConfigModal` in `app.js`;
+`generate_metadata_files` in `server.py`, `POST /api/deployment/<dep>/metadata/generate`) builds
+every field from these sources, in this order (later wins):
+1. **Template** — `glider_config_files_json/raw_json/uvi_config_template.json`, read fresh from
+   disk on every Generate (no restart needed). One template for **all** UVI gliders (the
+   uvi_02 standard; creator = Travis Hamlin). Missing/invalid template → 409, Generate button
+   disabled with a red banner. Edited in **Settings → Config Template** (form + raw JSON) or the
+   Template files viewer below it (`/api/settings/config-template`, `/api/settings/template-files`).
+2. **Mission fields** from the form (`_MISSION_KEYS`: summary, comment, project, program,
+   acknowledgment, contributor name/role, sea_name). A blank field keeps the deployment's existing
+   value (`generate-defaults` pre-fills them), written to both GA and the deployment block.
+3. **Platform block** — ERDDAP fetch if given, else this deployment's own platform, else the
+   most recent complete config **of the same glider** (`_find_base_deployment`, never another
+   glider). WMO ids / `gts_ingest` follow the same source.
+4. **Instruments** — ERDDAP list, else `copy_from`'s `instruments.json` (warns if from a
+   different glider — serials/cal dates), else the folder's existing file. `sensor_defs.json`
+   is only copied via `copy_from`; folders still missing it get a warning.
+
+**Reserved keys — never put these in the template** (`_template_reserved_keys`, save rejects them):
+- `cdm_data_type` / `featureType`: written per folder from `_FOLDER_TYPE_ATTRS` (profile =
+  `TrajectoryProfile`/`TrajectoryProfile`; trajectory folders = `Trajectory`/`trajectory`). These
+  match the NetCDF output, but the config value is cosmetic anyway: gncutils overwrites both per
+  writer (`BaseTrajectoryNetCDFWriter.py:371-376`) and Stage 6 re-sets profile files.
+  `cdm_profile_variables` is dropped from the trajectory folders.
+- `title`, geospatial bounds, time coverage, `history`, `source`: written blank, filled by gncutils
+  per file. `processing_level` is rewritten for QC'd files by Stage 8 (`glider_qartod_qc.py` ~493).
+- `id`, `date_*`: set by the generator.
+- **`references` belongs in `global_attributes` only.** gncutils merges the `deployment.json`
+  `global_attributes` block **on top of** `global_attributes.json`
+  (`BaseTrajectoryNetCDFWriter.py:1089-1090`), so a copy there silently wins — that is how older
+  configs ended up with only the rucool URL in every NetCDF. "Load from deployment" in Settings
+  honours that precedence when building a template from an old config.
+
+`erddap_fetch` uses `_ssl_ctx()` (default context + certifi bundle when installed): Python can't
+fetch a missing intermediate cert the way Windows does, so a fresh machine can fail
+`CERTIFICATE_VERIFY_FAILED` against Rutgers ERDDAP even though the browser works.
+
+**Tests:** `py -3.10 -m unittest discover -s electron_app/python/tests -v` — redirects `REPO_DIR`
+to a temp copy of `raw_json` with synthetic configs; never touches real configs.
+
 ## Git
 
 - Repo: https://github.com/thamlinusvi/glider-processing-pipeline.git · branch: **master**.
@@ -306,7 +354,6 @@ there's no user-visible indication of which (slower) path is active.
 - AD2CP lab testing feature: test mode (`is_test`, `ad2cp/tests/`) exists; likely needs
   dedicated UI/workflow improvements. Start from `_adcp_base_dir`, `_ADCP_TEST_OUTPUTS`,
   `adcp_create_test`, and the test tab in the frontend.
-- In-app glider config file generator: UI flow that generates the `glider_config_files_json/`
-  files (`global_attributes.json`, `instruments.json`, `sensor_defs.json`, etc.) for a new
-  deployment by (a) pulling metadata from an ERDDAP endpoint the user points to and (b) using
-  recent deployment configs as templates. Currently done manually / via Claude outside the app.
+- Generate Config is built (see section above). Remaining: regenerate older deployments' configs
+  to the template standard as they're reprocessed, and copy configs to beluga (configs are
+  gitignored, so they don't arrive with a pull).
