@@ -1181,8 +1181,11 @@ function buildMissionSelectPanel (dep, badge) {
     const p = last.proposal
     summary.innerHTML = ''
     summary.appendChild(h('div', {},
-      h('b', {}, 'Mission window: '), `${p.start || '(start of data)'}  →  ${p.end || '(end of data)'}`,
-      p.end_reason ? h('span', { class: 'ms-dim' }, `   — ends at ${p.end_reason}`) : null))
+      h('b', {}, 'Mission window: '), p.kept_first ? `${p.kept_first}  →  ${p.kept_last}` : '(no files kept)',
+      h('span', { class: 'ms-dim' }, '   (first and last file kept, start times in UTC)')))
+    summary.appendChild(h('div', { class: 'ms-dim' },
+      `Automatic selection: from ${p.start || 'the start of the data'} ` +
+      (p.end ? `up to the ${p.end_reason}` : 'to the end of the data')))
     summary.appendChild(h('div', {}, h('b', {}, `${p.kept} kept`), `,  ${p.excluded} moved to data_not_from_mission/`,
       p.keep_all ? '  (keep all)' : ''))
     for (const w of p.warnings) summary.appendChild(h('div', { class: 'ms-warn' }, '⚠ ' + w))
@@ -1200,8 +1203,9 @@ function buildMissionSelectPanel (dep, badge) {
       const cb = h('input', { type: 'checkbox', title: 'Keep this file' })
       cb.checked = f.keep
       cb.addEventListener('change', () => {
-        if (cb.checked) { opts.include.add(f.file); opts.exclude.delete(f.file) }
-        else            { opts.exclude.add(f.file); opts.include.delete(f.file) }
+        // Back to the automatic choice = no override, so a later script/gap change still applies
+        opts.include.delete(f.file); opts.exclude.delete(f.file)
+        if (cb.checked !== f.auto_keep) (cb.checked ? opts.include : opts.exclude).add(f.file)
         analyze()
       })
       tbody.appendChild(h('tr', { class: f.keep ? (f.flags.length ? 'ms-row-flag' : '') : 'ms-row-out' },
@@ -1521,18 +1525,18 @@ function showPreflightPanel (dep, data, bodyEl, badge) {
     boundaryCard = h('div', { class: 'preflight-boundary-card' },
       h('div', { class: 'preflight-file-header' },
         h('span', { class: 'preflight-file-name' }, 'regional_boundaries.yml'),
-        h('span', { class: 'preflight-badge preflight-badge-warn' }, 'UPDATE NEEDED'),
+        h('span', { class: 'preflight-badge preflight-badge-warn' }, 'WIDER BOUNDARY NEEDED'),
       ),
       h('div', { class: 'preflight-note preflight-warn' },
         `⚠ ${rc.n_outside} of ${rc.n_profiles} profiles fall outside the current USVI ` +
         `boundary (lat up to ${rc.data_lat[1].toFixed(3)}°N, lon to ${rc.data_lon[0].toFixed(3)}°). ` +
         'Profiles outside the region use global (less strict) QC thresholds. ' +
-        'This file is shared across all USVI deployments.'),
+        'Applying saves a wider boundary for this deployment only; other deployments are not affected.'),
       ...(mapEl ? [mapEl] : []),
       boundsTable,
       h('label', { class: 'preflight-checkbox-label' },
         cbBoundary,
-        'Update USVI regional boundary (global — applies to all USVI deployments)'),
+        'Save this USVI boundary for this deployment'),
     )
   }
 

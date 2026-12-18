@@ -14,7 +14,7 @@ warnings.filterwarnings('ignore', category=RuntimeWarning, module='xarray')
 _ENGINE = None
 try:
     import netCDF4  # noqa: F401
-    _ENGINE = 'netCDF4'
+    _ENGINE = 'netcdf4'
 except (ImportError, ValueError):
     pass
 

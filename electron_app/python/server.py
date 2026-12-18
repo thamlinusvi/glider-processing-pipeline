@@ -1008,7 +1008,7 @@ def preflight_apply(dep):
         return jsonify({
             'ok':     ok,
             'output': result.stdout,
-            'error':  result.stderr if not ok else '',
+            'error':  (result.stderr.strip() or result.stdout.strip()) if not ok else '',
         })
     except Exception as e:
         return jsonify({'error': str(e)}), 500

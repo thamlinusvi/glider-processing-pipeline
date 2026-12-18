@@ -221,11 +221,7 @@ def propose(records, dep, start_script, next_deployment=None,
     files = []
     for r in records:
         t = r['fileopen']
-        if r['file'] in inc:
-            keep, reason = True, 'kept by user'
-        elif r['file'] in exc:
-            keep, reason = False, 'excluded by user'
-        elif t is None:
+        if t is None:
             keep, reason = False, 'no readable fileopen_time in the header'
         elif start and t < start:
             keep, reason = False, f'before the mission start ({_fmt(start)})'
@@ -233,13 +229,20 @@ def propose(records, dep, start_script, next_deployment=None,
             keep, reason = False, f'after the mission end: {end_reason}'
         else:
             keep, reason = True, 'within the mission'
+        # A user choice only counts when it differs from the automatic one, so ticking and
+        # unticking a file brings its original reason back.
+        auto_keep = keep
+        if r['file'] in inc and not auto_keep:
+            keep, reason = True, f'kept by user (automatic: {reason})'
+        elif r['file'] in exc and r['file'] not in inc and auto_keep:
+            keep, reason = False, f'excluded by user (automatic: {reason})'
         flags = []
         if keep and r['glider'] and r['glider'] != glider:
             flags.append(f'glider name "{r["glider"]}" is not {glider}')
         if keep and (r['mission_name'] or '').lower() in BENCH_SCRIPTS:
             flags.append(f'"{r["mission_name"]}" is usually a bench-test script')
         files.append({'file': r['file'], 'mission_name': r['mission_name'],
-                      'fileopen': _fmt(t), 'glider': r['glider'], 'keep': keep,
+                      'fileopen': _fmt(t), 'glider': r['glider'], 'keep': keep, 'auto_keep': auto_keep,
                       'reason': reason, 'flags': flags, 'where': r['where']})
 
     kept = [f for f in files if f['keep']]
@@ -248,6 +251,7 @@ def propose(records, dep, start_script, next_deployment=None,
     flagged = [f for f in kept if f['flags']]
     if flagged:
         warnings.append(f'{len(flagged)} kept file(s) look unusual — check the flagged rows.')
+    kept_times = sorted(f['fileopen'] for f in kept if f['fileopen'])     # ISO-like: sorts by time
 
     return {
         'deployment':   dep,
@@ -256,6 +260,9 @@ def propose(records, dep, start_script, next_deployment=None,
         'start':        _fmt(start),
         'end':          _fmt(end),
         'end_reason':   end_reason,
+        # First/last file actually kept (user ticks included); start/end are the automatic rule.
+        'kept_first':   kept_times[0] if kept_times else None,
+        'kept_last':    kept_times[-1] if kept_times else None,
         'kept':         len(kept),
         'excluded':     len(files) - len(kept),
         'warnings':     warnings,

@@ -101,7 +101,10 @@ This file is held to a high bar — treat it as a living document, not a one-tim
   variables are opt-in per deployment, not automatic. Region matching
   (`glider_qartod_qc.py`'s `build_global_regional_config()`) is filename-convention-based
   (`<region>_configs.yml` must match `regional_boundaries.yml`'s `region:` key) — a mismatch
-  fails silently, falling through to no regional config, not an error.
+  fails silently, falling through to no regional config, not an error. A deployment can have its
+  own `deployments/<year>/<dep>/config/qc/regional_boundaries.yml` (saved by Stage 3 when its
+  profiles fall outside the USVI box): regions in it replace the same-named shared ones for that
+  deployment only (`load_region_bounds()`), and the shared file is never written by the app.
 - `gncutils/`, `rugliderqc/` — vendored/adapted third-party processing packages, invoked as
   Docker subprocess scripts, never `import`ed (see below). Each has its own thin upstream
   README — the real project-specific documentation is `CHANGES_FROM_RUTGERS.md`, not these.

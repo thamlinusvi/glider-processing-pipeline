@@ -31,7 +31,7 @@ import xarray as xr
 _ENGINE = None
 try:
     import netCDF4  # noqa: F401
-    _ENGINE = 'netCDF4'
+    _ENGINE = 'netcdf4'
 except (ImportError, ValueError):
     pass
 if _ENGINE is None:
@@ -220,16 +220,25 @@ def read_profile_positions(nc_dir):
     return lats, lons
 
 
-def read_region_boundaries(base_dir):
+# qc/config lives with the code, not in base_dir: the two differ when the data is kept in a
+# separate folder, and Stage 4 mounts the repo's qc/ (see _docker_run in pipeline/stages.py).
+_REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BOUNDARIES_PATH = os.path.join(_REPO_DIR, 'qc', 'config', 'global_regional', 'regional_boundaries.yml')
+
+
+def read_region_boundaries(config_dir):
     """
-    Load qc/config/global_regional/regional_boundaries.yml.
-    Returns (parsed_dict, full_path).
+    Load the region boundaries Stage 4 will use for a deployment: its own
+    config/qc/regional_boundaries.yml if that has a usvi region, else the shared repo file.
+    Returns (parsed_dict, full_path); parsed_dict is None if neither exists.
     """
-    path = os.path.join(base_dir, 'qc', 'config', 'global_regional', 'regional_boundaries.yml')
-    if not os.path.isfile(path):
-        return None, path
-    with open(path, 'r', encoding='utf-8') as f:
-        return yaml.safe_load(f), path
+    for path in (os.path.join(config_dir, 'regional_boundaries.yml'), BOUNDARIES_PATH):
+        if os.path.isfile(path):
+            with open(path, 'r', encoding='utf-8') as f:
+                data = yaml.safe_load(f)
+            if path == BOUNDARIES_PATH or get_region_bounds(data):
+                return data, path
+    return None, BOUNDARIES_PATH
 
 
 def get_region_bounds(region_data, region_name='usvi'):
@@ -257,29 +266,41 @@ def profiles_within_bounds(lats, lons, bounds):
                for la, lo in zip(lats, lons))
 
 
-def compute_proposed_boundary(lats, lons, buffer=0.5):
+def compute_proposed_boundary(lats, lons, current_bounds=None, buffer=0.5):
     """
-    Buffered bounding box around the profile positions, rounded to 1 d.p.
+    Buffered bounding box around the profile positions, rounded to 1 d.p. Sides that already
+    cover the data keep their current value, so a proposal only ever widens the box.
+    current_bounds = (lon_min, lon_max, lat_min, lat_max) or None
     Returns (lat_min, lat_max, lon_min, lon_max).
     """
-    return (round(min(lats) - buffer, 1),
-            round(max(lats) + buffer, 1),
-            round(min(lons) - buffer, 1),
-            round(max(lons) + buffer, 1))
+    la0, la1, lo0, lo1 = min(lats), max(lats), min(lons), max(lons)
+    box = [round(la0 - buffer, 1), round(la1 + buffer, 1),
+           round(lo0 - buffer, 1), round(lo1 + buffer, 1)]
+    if current_bounds:
+        c_lo0, c_lo1, c_la0, c_la1 = current_bounds
+        if c_la0 <= la0: box[0] = c_la0
+        if c_la1 >= la1: box[1] = c_la1
+        if c_lo0 <= lo0: box[2] = c_lo0
+        if c_lo1 >= lo1: box[3] = c_lo1
+    return tuple(box)
 
 
 def build_updated_boundaries_yml(region_data, lat_min, lat_max, lon_min, lon_max,
                                   region_name='usvi'):
     """
-    Return full regional_boundaries.yml content with the named region's polygon updated.
+    Return a deployment's regional_boundaries.yml: just the named region, with its polygon
+    updated. Stage 4 takes every other region from the shared file.
     The polygon is stored as four corner points (SW→SE→NE→NW order).
     """
-    data = copy.deepcopy(region_data)
+    data = {'regions': [copy.deepcopy(r) for r in region_data.get('regions', [])
+                        if r.get('region') == region_name]}
     for r in data.get('regions', []):
         if r.get('region') == region_name:
             r['boundaries']['longitude'] = [lon_min, lon_max, lon_max, lon_min]
             r['boundaries']['latitude']  = [lat_min, lat_min, lat_max, lat_max]
-    return yaml.dump(data, default_flow_style=False, sort_keys=False)
+    return ('# USVI QC boundary for this deployment only (overrides the shared '
+            'qc/config/global_regional/regional_boundaries.yml)\n'
+            + yaml.dump(data, default_flow_style=False, sort_keys=False))
 
 
 def generate_region_map(lats, lons, current_bounds, proposed_bounds):
@@ -371,7 +392,7 @@ def generate_region_map(lats, lons, current_bounds, proposed_bounds):
     return base64.b64encode(buf.read()).decode('ascii')
 
 
-def analyze_region_coverage(nc_dir, base_dir):
+def analyze_region_coverage(nc_dir, config_dir):
     """
     Check whether the deployment's profile track falls within the configured
     USVI QARTOD region.  Returns a dict included in PREFLIGHT_JSON.
@@ -384,8 +405,12 @@ def analyze_region_coverage(nc_dir, base_dir):
         print('  No profile positions found — skipping boundary check.', flush=True)
         return {'coverage_ok': True, 'note': 'No profile positions found'}
 
-    region_data, boundaries_path = read_region_boundaries(base_dir)
+    region_data, boundaries_path = read_region_boundaries(config_dir)
     current_bounds = get_region_bounds(region_data)
+    if current_bounds is None:
+        print(f'  WARNING: no usvi region found in {boundaries_path} — skipping boundary check.',
+              flush=True)
+        return {'coverage_ok': True, 'note': 'USVI boundary not found'}
 
     n_out = 0
     if current_bounds:
@@ -409,13 +434,11 @@ def analyze_region_coverage(nc_dir, base_dir):
     if coverage_ok:
         print(f'  All {len(lats)} profiles fall within the USVI boundary.', flush=True)
     else:
-        lat_min, lat_max, lon_min, lon_max = compute_proposed_boundary(lats, lons)
+        lat_min, lat_max, lon_min, lon_max = compute_proposed_boundary(lats, lons, current_bounds)
         proposed_bounds = (lon_min, lon_max, lat_min, lat_max)
 
         result['proposed_lat']         = [lat_min, lat_max]
         result['proposed_lon']         = [lon_min, lon_max]
-        result['boundaries_content']   = build_updated_boundaries_yml(
-            region_data or {'regions': []}, lat_min, lat_max, lon_min, lon_max)
         result['map_base64']           = generate_region_map(
             lats, lons, current_bounds, proposed_bounds)
 
@@ -494,33 +517,31 @@ def main(args):
             else:
                 print(f'  Unchanged: {fname}', flush=True)
 
-        # Optional: update global regional_boundaries.yml if user confirmed.
-        # The write path is always recomputed here, never taken from the
-        # request body — `read_region_boundaries()` below computes the exact
-        # same path, so this is a no-op for any legitimate request and just
-        # removes the client's ability to redirect the write.
+        # Optional: write this deployment's own regional_boundaries.yml if user confirmed
+        # (never the shared one, which every USVI deployment uses).
+        # Path and content are always rebuilt here from the file on disk, never taken
+        # from the request body: only the four box values come from the client.
         rc = data.get('region_coverage', {})
         if rc.get('update_requested'):
-            bpath = os.path.join(base_dir, 'qc', 'config', 'global_regional', 'regional_boundaries.yml')
             try:
-                # If user edited the boundary values, rebuild YAML from their inputs;
-                # otherwise fall back to the auto-proposed content.
-                user_lat = rc.get('user_lat')   # [lat_min, lat_max] or None
-                user_lon = rc.get('user_lon')   # [lon_min, lon_max] or None
-                if user_lat and user_lon:
-                    region_data, _ = read_region_boundaries(base_dir)
-                    content = build_updated_boundaries_yml(
-                        region_data or {'regions': []},
-                        float(user_lat[0]), float(user_lat[1]),
-                        float(user_lon[0]), float(user_lon[1]),
-                    )
-                else:
-                    content = rc.get('boundaries_content', '')
-                with open(bpath, 'w', encoding='utf-8') as f:
+                region_data, src = read_region_boundaries(config_dir)
+                if get_region_bounds(region_data) is None:
+                    raise ValueError(f'no usvi region found in {src}')
+                try:
+                    la0, la1 = map(float, rc.get('user_lat') or rc.get('proposed_lat') or ())
+                    lo0, lo1 = map(float, rc.get('user_lon') or rc.get('proposed_lon') or ())
+                except (TypeError, ValueError):
+                    raise ValueError('all four boundary values are needed')
+                if not (-90 <= la0 < la1 <= 90 and -180 <= lo0 < lo1 <= 180):
+                    raise ValueError(f'invalid boundary: lat {la0} to {la1}, lon {lo0} to {lo1}')
+                content = build_updated_boundaries_yml(region_data, la0, la1, lo0, lo1)
+                with open(os.path.join(config_dir, 'regional_boundaries.yml'), 'w', encoding='utf-8') as f:
                     f.write(content)
-                print(f'  Updated: regional_boundaries.yml (global USVI boundary)', flush=True)
-            except OSError as e:
-                print(f'  ERROR: Could not write regional_boundaries.yml: {e}', flush=True)
+                print('  Saved: regional_boundaries.yml (USVI boundary for this deployment only)', flush=True)
+            except (OSError, ValueError) as e:
+                print(f'ERROR: Deployment config files were written, but regional_boundaries.yml '
+                      f'was not saved: {e}', flush=True)
+                return 1
 
         print('', flush=True)
         print('Pre-flight config applied successfully.', flush=True)
@@ -565,7 +586,7 @@ def main(args):
               flush=True)
 
     # ── Regional boundary coverage check ─────────────────────────────────────
-    region_coverage = analyze_region_coverage(nc_dir, base_dir)
+    region_coverage = analyze_region_coverage(nc_dir, config_dir)
 
     # ── Build config file contents ────────────────────────────────────────────
     configs = {}

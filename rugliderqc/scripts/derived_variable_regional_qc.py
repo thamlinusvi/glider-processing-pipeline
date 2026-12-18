@@ -165,7 +165,7 @@ def main(args):
                 if TARGET_SENSOR not in ds.data_vars:
                     continue
 
-                c = build_global_regional_config(ds, qc_config_root)
+                c = build_global_regional_config(ds, qc_config_root, deployment_qc_config_root)
                 times = cf.convert_epoch_ts(ds['time'])
 
                 config_info = c['streams'].get(TARGET_SENSOR)

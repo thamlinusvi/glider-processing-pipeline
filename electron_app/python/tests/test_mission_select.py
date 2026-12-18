@@ -250,7 +250,37 @@ class ProposeTests(unittest.TestCase):
         self.assertTrue(any('look unusual' in w for w in p['warnings']))
         p2 = ms.propose(f.records(), dep, 'od5.mi', exclude=[f.names[2]], include=[])
         self.assertEqual(dropped(p2), [f.names[2]])
-        self.assertEqual([x['reason'] for x in p2['files'] if x['file'] == f.names[2]], ['excluded by user'])
+        self.assertEqual([x['reason'] for x in p2['files'] if x['file'] == f.names[2]], ['excluded by user (automatic: within the mission)'])
+
+    def test_reason_returns_when_user_undoes_a_choice(self):
+        f = Folder(DEP_1324, FILES_1324)
+        self.addCleanup(f.cleanup)
+        def row(name, **k):
+            return next((x['keep'], x['auto_keep'], x['reason'])
+                        for x in ms.propose(f.records(), DEP_1324, 'od5.mi', **k)['files'] if x['file'] == name)
+        out, inside = f.names[0], f.names[5]
+        auto_out, auto_in = row(out), row(inside)
+        self.assertIn('before the mission start', auto_out[2])
+        self.assertEqual(row(out, include=[out]), (True, False, f'kept by user (automatic: {auto_out[2]})'))
+        self.assertEqual(row(out, exclude=[out]), auto_out)         # ticked, then unticked
+        self.assertEqual(row(inside, exclude=[inside]), (False, True, f'excluded by user (automatic: {auto_in[2]})'))
+        self.assertEqual(row(inside, include=[inside]), auto_in)    # unticked, then ticked
+
+
+    def test_kept_window_follows_user_changes(self):
+        f = Folder(DEP_1324, FILES_1324)
+        self.addCleanup(f.cleanup)
+        opened = {x['file']: x['fileopen'] for x in ms.propose(f.records(), DEP_1324, 'od5.mi')['files']}
+        auto = kept(ms.propose(f.records(), DEP_1324, 'od5.mi'))
+        p = ms.propose(f.records(), DEP_1324, 'od5.mi')
+        self.assertEqual((p['kept_first'], p['kept_last']), (opened[auto[0]], opened[auto[-1]]))
+        self.assertLess(p['kept_last'], p['end'])               # end is the first file cut, not kept
+        p = ms.propose(f.records(), DEP_1324, 'od5.mi', exclude=[auto[0], auto[-1]])
+        self.assertEqual((p['kept_first'], p['kept_last']), (opened[auto[1]], opened[auto[-2]]))
+        p = ms.propose(f.records(), DEP_1324, 'od5.mi', include=f.names)
+        self.assertEqual((p['kept_first'], p['kept_last']), (min(opened.values()), max(opened.values())))
+        p = ms.propose(f.records(), DEP_1324, 'od5.mi', exclude=f.names)
+        self.assertEqual((p['kept_first'], p['kept_last']), (None, None))
 
 
 class ApplyTests(unittest.TestCase):

@@ -25,16 +25,37 @@ import rugliderqc.common as cf
 from rugliderqc.loggers import logfile_basename, setup_logger, logfile_deploymentname
 
 
-def build_global_regional_config(ds, qc_config_root):
+def load_region_bounds(qc_config_root, deployment_qc_config_root=None):
+    """
+    Load the shared regional boundaries, with any region also listed in the deployment's own
+    config/qc/regional_boundaries.yml (optional, written by Stage 3) replacing the shared one.
+    :param qc_config_root: root directory where QC configuration files are located
+    :param deployment_qc_config_root: the deployment's config/qc directory
+    """
+    regions = loadconfig(os.path.join(qc_config_root, 'global_regional', 'regional_boundaries.yml'))['regions']
+    if deployment_qc_config_root:
+        deployment_file = os.path.join(deployment_qc_config_root, 'regional_boundaries.yml')
+        if os.path.isfile(deployment_file):
+            own = loadconfig(deployment_file)['regions']
+            names = [r['region'] for r in own]
+            regions = own + [r for r in regions if r['region'] not in names]
+    return {'regions': regions}
+
+
+def build_global_regional_config(ds, qc_config_root, deployment_qc_config_root=None):
     """
     Find the appropriate climatology, spike, and rate of change configuration for the dataset
     :param ds: glider data xarray dataset
     :param qc_config_root: root directory where QC configuration files are located
+    :param deployment_qc_config_root: the deployment's config/qc directory, which may hold its own region boundaries
     """
     #profile_time = pd.to_datetime(ds.profile_time.values)
     profile_time = cf.convert_epoch_ts(ds['profile_time'])
     profile_lon = ds.profile_lon.values
     profile_lat = ds.profile_lat.values
+
+    # Find regional boundaries (if available)
+    region_bounds = load_region_bounds(qc_config_root, deployment_qc_config_root)
 
     # Set the path for the global and regional configuration files
     qc_config_root = os.path.join(qc_config_root, 'global_regional')
@@ -44,9 +65,6 @@ def build_global_regional_config(ds, qc_config_root):
     c_global = Config(global_config_file)
     c = c_global.config['contexts'][0]
 
-    # Find regional boundaries (if available)
-    region_file = os.path.join(qc_config_root, 'regional_boundaries.yml')
-    region_bounds = loadconfig(region_file)
     best_region = {'priority': 100, 'region': 'global'}
 
     # look for highest priority region containing profile lon and lat, with existing config
@@ -481,7 +499,7 @@ def main(args):
                     ds[qc_varname] = da
 
                 # Find the configuration files for the climatology, spike, rate of change, and pressure tests
-                c = build_global_regional_config(ds, qc_config_root)
+                c = build_global_regional_config(ds, qc_config_root, deployment_qc_config_root)
                 logging.debug('Using configuration file for region: {:s} and time window: {:s} to {:s}'.format(c['region'],c['window']['starting'].strftime("%b-%d"),c['window']['ending'].strftime("%b-%d")))
 
                 # run climatology, spike, rate of change, and pressure tests

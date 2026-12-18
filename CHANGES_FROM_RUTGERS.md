@@ -1313,6 +1313,7 @@ Without these lines the Docker build fails at the `conda env create` step.
 | `scripts/glider_qartod_qc.py` (again) | Refactor | Extracted regional streams-test loop into `run_regional_stream_tests()` so a new script could reuse it for `pH`; verified byte-identical |
 | `scripts/derived_variable_regional_qc.py` | New script | `pH` never got regional QC since it doesn't exist until after `glider_qartod_qc` runs; near-free no-op today, no deployment has pH yet |
 | `scripts/glider_qartod_qc.py` (again) | Bug fix | Unmatched regional test types (oxygen's `gross_range_test`/`flat_line_test`) silently corrupted `density`'s QC-variable metadata; now skipped with a warning instead |
+| `scripts/glider_qartod_qc.py` + `scripts/derived_variable_regional_qc.py` | New feature | `load_region_bounds()`: a deployment's own `config/qc/regional_boundaries.yml` replaces same-named shared regions for that deployment only; no change when the file is absent |
 | `config/global_regional/global_configs.yml` | RBR support + date range fix | Added `sci_water_pressure`; window ended 2021 |
 | `config/global_regional/usvi_configs.yml` | RBR support + added density QC | Added `sci_water_pressure` and `density` streams |
 | `config/gross_flatline/rbr_legato3_ctd_gross_flatline.yml` | RBR support | Added `sci_water_pressure` flat_line_test |
