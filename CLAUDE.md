@@ -111,12 +111,34 @@ This file is held to a high bar — treat it as a living document, not a one-tim
 
 ## Main pipeline (non-AD2CP) — the primary workflow
 
-A normal deployment runs 9 fixed stages (`app/pipeline/state.py` ~line 9), science and
+A normal deployment runs 10 fixed stages (`app/pipeline/state.py` ~line 11), science and
 flight tracks partly in parallel:
 
 1. **`dbd_to_dat`** — DBD+EBD → `dat_files/<dep>/merged_data/` (Docker).
 2. **`dbd_to_dat_flight`** — DBD-only → `dat_files/<dep>/flight_data/` (Docker); copies only
    `.dbd` files to a temp dir first so the merge script never sees EBD files.
+   - **`select_mission_data`** (UI "Stage 1c — Select Mission Data", added 2026-12-17) —
+     `incoming_data/<dep>` often holds other missions' files (bench tests as `unit_1108`, earlier
+     deployments still on the card, later bench tests). This stage keeps whole DAT files only:
+     start = first file of the run of the user-chosen launch script nearest the deployment-name
+     time (default `od*.mi` — `od.mi`/`od5.mi`; the name's timestamp is the in-water time, UTC);
+     end = earliest of the next run of that script, the same glider's next deployment (from
+     `incoming_data/`), or a gap > N days (default 3). Times come only from DAT headers
+     (`fileopen_time`, `mission_name`) so it is fast. Excluded files are **moved** to
+     `merged_data/` and `flight_data/` `/data_not_from_mission/` — Stage 2 globs `*.dat`
+     non-recursively, so it needs no change. NetCDFs already made from excluded segments move to
+     the same subfolder in `gncutils_slocum_nc_output/<dep>/{trajectory_*}` (by segment name) and
+     `profile/` (by profile time — profile files are named by time, not segment). Re-runnable and
+     reversible; `dat_files/<dep>/mission_selection.json` records the choice. **Interactive, not a
+     subprocess:** `STAGE_INFO['select_mission_data']['interactive']`; the card is
+     `buildMissionSelectPanel` (app.js); endpoints `POST /api/deployment/<dep>/mission-select/
+     {analyze,apply}` (apply recomputes server-side, never trusts a client list). Logic in
+     `app/pipeline/mission_select.py`, tests `electron_app/python/tests/test_mission_select.py`.
+     **Gates:** 2a/2b/2c return 409 until this stage is done ("Keep all files" for single-mission
+     data); a successful 1a/1b re-run resets it to not_run (`_after_stage_done`), because
+     re-converting writes the excluded DATs back. Bench-test scripts / other glider names inside
+     the window are flagged, never auto-dropped (`lastgasp`/`initial`/`autoexec` can run
+     mid-mission).
 3. **`dat_to_profile_nc`** — profile NetCDF, used for QC (Docker).
 4. **`dat_to_trajectory_nc`** — science trajectory NC, used for map/flight-stats (Docker).
 5. **`dat_to_trajectory_flight_nc`** — flight-only trajectory NC when no EBD/science data

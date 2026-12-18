@@ -400,6 +400,21 @@ STAGE_INFO = {
         'source_fn':   lambda b, d: os.path.join(b, 'incoming_data', d),
         'output_fn':   lambda b, d: os.path.join(b, 'dat_files', d, 'flight_data'),
     },
+    'select_mission_data': {
+        'label':       'Stage 1c — Select Mission Data',
+        'description': (
+            'Keep only the DAT files that belong to this deployment. Pick the mission script '
+            'that marks a launch (usually od.mi / od5.mi); files before that launch, after '
+            'the next launch or the next deployment, or after a long gap are moved to '
+            'data_not_from_mission/ inside merged_data/ and flight_data/ (nothing is deleted, '
+            'and NetCDFs already made from them are moved too). Review the list, then Apply. '
+            'Re-run this stage after re-running Stage 1a or 1b.'
+        ),
+        'manual':      False,
+        'interactive': True,     # no subprocess: reviewed and applied in the UI
+        'source_fn':   lambda b, d: os.path.join(b, 'dat_files', d),
+        'output_fn':   lambda b, d: os.path.join(b, 'dat_files', d, '<folder>', 'data_not_from_mission'),
+    },
     'dat_to_profile_nc': {
         'label':       'Stage 2a — DAT → Profile NetCDF',
         'description': ('Run dba_to_profile_nc.py to produce science profile NetCDF files '

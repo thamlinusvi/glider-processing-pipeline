@@ -546,6 +546,7 @@ function shortLabel (stageKey) {
   const map = {
     dbd_to_dat:           'DBD→DAT (Sci)',
     dbd_to_dat_flight:    'DBD→DAT (Flt)',
+    select_mission_data:  'Mission Data',
     dat_to_profile_nc:    'Profile NC',
     dat_to_trajectory_nc:        'Traj NC (Sci)',
     dat_to_trajectory_flight_nc: 'Traj NC (Flt)',
@@ -628,6 +629,7 @@ function _depChecklist (dep, h_) {
     step(h_.metadata_complete, 'Add metadata files',  !h_.metadata_complete ? 'Open Metadata page — add deployment.json, global_attributes.json, instruments.json' : null),
     step(h_.sensor_defs_valid, 'Build sensor defs',   !h_.sensor_defs_valid ? 'Metadata page → Build Sensor Defs → Copy to this deployment' : null),
     step(false,                'Run Stage 1 → DAT',   'Pipeline page — convert raw binary files to DAT'),
+    step(false,                'Run Stage 1c → Select Mission Data', 'Pipeline page — keep only the files from this mission'),
     step(false,                'Run Stages 2a/2b/2c → NetCDF', 'Pipeline page — convert DAT to NetCDF'),
   )
 }
@@ -871,7 +873,11 @@ function buildStageCard (sk, info, initialStatus, dep, stateEntry = {}) {
 
   const bodyEl = h('div', { class: 'stage-body' }, desc, paths)
 
-  if (info.manual) {
+  if (info.interactive) {
+    // ── Interactive stage (Stage 1c) — reviewed and applied here, no subprocess ──
+    bodyEl.appendChild(buildMissionSelectPanel(dep, badge))
+
+  } else if (info.manual) {
     // ── Manual stage ────────────────────────────────
     const note = h('div', { class: 'manual-note' }, info.manual_note || 'This step is performed manually.')
     const btnDone   = h('button', { class: 'btn-success',   onclick: () => markManual(dep, sk, 'done',    badge) }, '✔  Mark as Done')
@@ -1120,6 +1126,133 @@ function buildStageCard (sk, info, initialStatus, dep, stateEntry = {}) {
   return h('div', { class: 'stage-card' }, cardHeader, bodyEl)
 }
 
+/* ── Stage 1c: Select Mission Data panel ─────────────────────────────────────
+   Nothing moves until Apply. The server recomputes the selection on Apply from the same
+   inputs (script, gap, per-file overrides), so this panel only sends choices, not lists. */
+function buildMissionSelectPanel (dep, badge) {
+  const url  = p => `/api/deployment/${encodeURIComponent(dep)}/mission-select/${p}`
+  const post = (p, body) => apiFetch(url(p), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  })
+  const opts = { script: null, gap_days: 3, include: new Set(), exclude: new Set() }
+
+  const selScript = h('select', { class: 'ms-select' })
+  const inGap     = h('input', { type: 'number', min: '0', step: '0.5', value: '3', class: 'stage-config-input', title: 'A gap longer than this (days) ends the mission. 0 = ignore gaps.' })
+  const selShow   = h('select', { class: 'ms-select' },
+    h('option', { value: 'notable' }, 'Excluded + flagged'),
+    h('option', { value: 'all' }, 'All files'),
+    h('option', { value: 'excluded' }, 'Excluded only'))
+  const btnReview = h('button', { class: 'btn-secondary' }, '🔍  Review files')
+  const btnApply  = h('button', { class: 'btn-success hidden' }, '✔  Apply selection')
+  const btnAll    = h('button', { class: 'btn-secondary hidden', title: 'Every DAT file belongs to this mission — move back anything excluded earlier' }, 'Keep all files')
+  const msg       = h('div', { class: 'ms-msg hidden' })
+  const summary   = h('div', { class: 'ms-summary hidden' })
+  const tableWrap = h('div', { class: 'ms-table-wrap hidden' })
+  const controls  = h('div', { class: 'stage-config-row hidden' },
+    h('label', { class: 'stage-config-label' }, 'Launch script:'), selScript,
+    h('label', { class: 'stage-config-label stage-config-label--gap' }, 'Gap (days):'), inGap,
+    h('label', { class: 'stage-config-label stage-config-label--gap' }, 'Show:'), selShow)
+  let last = null
+
+  const showMsg = (text, kind) => { msg.textContent = text; msg.className = `ms-msg ms-msg--${kind}` }
+
+  function render () {
+    const p = last.proposal
+    summary.innerHTML = ''
+    summary.appendChild(h('div', {},
+      h('b', {}, 'Mission window: '), `${p.start || '(start of data)'}  →  ${p.end || '(end of data)'}`,
+      p.end_reason ? h('span', { class: 'ms-dim' }, `   — ends at ${p.end_reason}`) : null))
+    summary.appendChild(h('div', {}, h('b', {}, `${p.kept} kept`), `,  ${p.excluded} moved to data_not_from_mission/`,
+      p.keep_all ? '  (keep all)' : ''))
+    for (const w of p.warnings) summary.appendChild(h('div', { class: 'ms-warn' }, '⚠ ' + w))
+    if (last.last_applied) {
+      const la = last.last_applied
+      summary.appendChild(h('div', { class: 'ms-dim' },
+        `Last applied ${la.applied_at}: script "${la.start_script || '—'}", ${la.kept} kept, ${la.excluded} excluded.`))
+    }
+    summary.classList.remove('hidden')
+
+    const mode = selShow.value
+    const rows = p.files.filter(f => mode === 'all' || !f.keep || (mode === 'notable' && f.flags.length))
+    const tbody = h('tbody')
+    for (const f of rows) {
+      const cb = h('input', { type: 'checkbox', title: 'Keep this file' })
+      cb.checked = f.keep
+      cb.addEventListener('change', () => {
+        if (cb.checked) { opts.include.add(f.file); opts.exclude.delete(f.file) }
+        else            { opts.exclude.add(f.file); opts.include.delete(f.file) }
+        analyze()
+      })
+      tbody.appendChild(h('tr', { class: f.keep ? (f.flags.length ? 'ms-row-flag' : '') : 'ms-row-out' },
+        h('td', {}, cb), h('td', { class: 'ms-mono' }, f.file), h('td', {}, f.mission_name || ''),
+        h('td', { class: 'ms-mono' }, f.fileopen || '?'),
+        h('td', {}, f.reason, ...f.flags.map(x => h('div', { class: 'ms-warn' }, '⚠ ' + x)))))
+    }
+    tableWrap.innerHTML = ''
+    tableWrap.appendChild(rows.length
+      ? h('table', { class: 'ms-table' },
+          h('thead', {}, h('tr', {}, ...['Keep', 'File', 'Mission script', 'Opened (UTC)', 'Reason'].map(t => h('th', {}, t)))),
+          tbody)
+      : h('div', { class: 'ms-dim' }, mode === 'all' ? 'No files.' : 'Nothing excluded or flagged — choose "All files" to see everything.'))
+    tableWrap.classList.remove('hidden')
+  }
+
+  async function analyze (extra = {}) {
+    showMsg('Reading DAT headers…', 'info')
+    try {
+      last = await post('analyze', {
+        script: opts.script, gap_days: opts.gap_days,
+        include: [...opts.include], exclude: [...opts.exclude], ...extra,
+      })
+    } catch (e) { showMsg(e.message, 'err'); return }
+    // Fill the script list once, with the server's default pre-selected.
+    if (!selScript.options.length) {
+      selScript.appendChild(h('option', { value: '' }, '(none — use the deployment time)'))
+      for (const sc of last.scripts) {
+        selScript.appendChild(h('option', { value: sc.script },
+          `${sc.script} — ${sc.count} file${sc.count !== 1 ? 's' : ''} — first ${sc.first || '?'}`))
+      }
+    }
+    selScript.value = last.proposal.start_script || ''
+    opts.script = last.proposal.start_script || ''
+    msg.className = 'ms-msg hidden'
+    ;[controls, btnApply, btnAll].forEach(el => el.classList.remove('hidden'))
+    btnReview.textContent = '↻  Refresh'
+    render()
+  }
+
+  async function doApply (keepAll) {
+    const p = last && last.proposal
+    const n = keepAll ? 0 : (p ? p.excluded : 0)
+    if (!keepAll && !confirm(`Move ${n} file${n !== 1 ? 's' : ''} (and any NetCDFs made from them) to data_not_from_mission/ and keep ${p.kept}?\n\nNothing is deleted — re-running this stage can move them back.`)) return
+    btnApply.disabled = btnAll.disabled = true
+    showMsg('Moving files…', 'info')
+    try {
+      const r = await post('apply', keepAll ? { keep_all: true } : {
+        script: opts.script, gap_days: opts.gap_days, include: [...opts.include], exclude: [...opts.exclude],
+      })
+      const m = r.moved
+      const done = `Applied: ${r.kept} kept, ${r.excluded} excluded. Moved out ${m.dat_excluded} DAT + ${m.nc_excluded} NetCDF; moved back ${m.dat_restored} DAT + ${m.nc_restored} NetCDF.`
+      badge.className = `status-badge ${statusClass('done')}`
+      badge.textContent = statusLabel('done')
+      await analyze(keepAll ? { keep_all: true } : {})
+      showMsg(done, 'ok')
+    } catch (e) { showMsg(e.message, 'err') }
+    btnApply.disabled = btnAll.disabled = false
+  }
+
+  btnReview.addEventListener('click', () => analyze())
+  selScript.addEventListener('change', () => { opts.script = selScript.value; analyze() })
+  inGap.addEventListener('change', () => { opts.gap_days = parseFloat(inGap.value) || 0; analyze() })
+  selShow.addEventListener('change', () => last && render())
+  btnApply.addEventListener('click', () => doApply(false))
+  btnAll.addEventListener('click', () => doApply(true))
+
+  return h('div', { class: 'ms-panel' },
+    h('div', { class: 'btn-row' }, btnReview, btnApply, btnAll),
+    controls, msg, summary, tableWrap)
+}
+
 function getStagePaths (sk, dep) {
   const b = window.APP.baseDir
   const y = dep ? dep.split('-')[1].slice(0, 4) : ''
@@ -1127,6 +1260,7 @@ function getStagePaths (sk, dep) {
   const paths = {
     dbd_to_dat:           { source: `${b}\\incoming_data\\${dep}`,  output: `${b}\\dat_files\\${dep}\\merged_data` },
     dbd_to_dat_flight:    { source: `${b}\\incoming_data\\${dep}`,  output: `${b}\\dat_files\\${dep}\\flight_data` },
+    select_mission_data:  { source: `${b}\\dat_files\\${dep}\\merged_data + flight_data`, output: `files not from the mission → …\\data_not_from_mission\\  (DAT and NetCDF folders)` },
     dat_to_profile_nc:    { source: `${b}\\dat_files\\${dep}\\merged_data`,                  output: `${b}\\gncutils_slocum_nc_output\\${dep}\\profile` },
     dat_to_trajectory_nc:        { source: `${b}\\dat_files\\${dep}\\merged_data`,  output: `${b}\\gncutils_slocum_nc_output\\${dep}\\trajectory_science` },
     dat_to_trajectory_flight_nc: { source: `${b}\\dat_files\\${dep}\\flight_data`, output: `${b}\\gncutils_slocum_nc_output\\${dep}\\trajectory_flight` },

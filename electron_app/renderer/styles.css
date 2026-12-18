@@ -3740,3 +3740,21 @@ button {
   font-size: 10px; font-weight: 600; color: #8a5a00; background: #fff1cc;
   border: 1px solid #e8c56a; border-radius: 8px; padding: 0 6px; flex-shrink: 0;
 }
+
+/* ── Stage 1c: Select Mission Data ──────────────────────────────────────────── */
+.ms-panel        { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; }
+.ms-select       { font-size: 12px; padding: 3px 6px; max-width: 420px; }
+.ms-msg          { font-size: 12px; padding: 7px 11px; border-radius: 5px; }
+.ms-msg--info    { background: #e8f4fd; border: 1px solid #b3d9f5; color: #31556f; }
+.ms-msg--ok      { background: #e8f5e9; border: 1px solid #a5d6a7; color: #2e7d32; }
+.ms-msg--err     { background: #fdecea; border: 1px solid #f5c2c0; color: #b71c1c; }
+.ms-summary      { font-size: 12px; line-height: 1.6; background: #edf2f7; border: 1px solid #dde3ea; border-radius: 6px; padding: 9px 12px; }
+.ms-warn         { color: #8a5300; }
+.ms-dim          { color: #78909c; }
+.ms-table-wrap   { max-height: 420px; overflow: auto; border: 1px solid #dde3ea; border-radius: 6px; }
+.ms-table        { width: 100%; border-collapse: collapse; font-size: 12px; }
+.ms-table th     { position: sticky; top: 0; background: #f5f7fa; text-align: left; padding: 5px 8px; border-bottom: 1px solid #dde3ea; }
+.ms-table td     { padding: 4px 8px; border-bottom: 1px solid #eef1f4; vertical-align: top; }
+.ms-mono         { font-family: Consolas, monospace; white-space: nowrap; }
+.ms-row-out td   { color: #90a4ae; background: #fafbfc; }
+.ms-row-flag td  { background: #fff8e1; }

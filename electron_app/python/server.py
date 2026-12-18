@@ -41,6 +41,7 @@ sys.path.insert(0, APP_DIR)
 from flask import Flask, jsonify, request, Response, send_file, abort
 
 from pipeline.stages import STAGE_INFO
+from pipeline import mission_select
 from pipeline.state  import (
     STAGES, load_state, set_stage_status,
     STATUS_RUNNING, STATUS_DONE, STATUS_FAILED, STATUS_NOT_RUN, STATUS_NEEDS_REVIEW,
@@ -328,6 +329,7 @@ def api_state():
             'description': v['description'],
             'manual':      v.get('manual', False),
             'manual_note': v.get('manual_note', ''),
+            'interactive': v.get('interactive', False),
         }
         for k, v in STAGE_INFO.items()
     }
@@ -588,6 +590,15 @@ def run_stage(dep, stage):
     info = STAGE_INFO[stage]
     if info.get('manual'):
         return jsonify({'error': 'Manual stage — use set-status instead'}), 400
+    if info.get('interactive'):
+        return jsonify({'error': f'"{info["label"]}" is reviewed and applied in the app, not run'}), 400
+    if stage in _NEEDS_MISSION_SELECTION:
+        sel = (load_state(_dep_dir(dep)).get(_MISSION_STAGE) or {}).get('status', STATUS_NOT_RUN)
+        if sel != STATUS_DONE:
+            return jsonify({
+                'error': f'Run "{STAGE_INFO[_MISSION_STAGE]["label"]}" first — it decides which DAT '
+                         f'files belong to {dep}. (Choose "Keep all files" there if they all do.)'
+            }), 409
 
     key = (dep, stage)
     with _lock:
@@ -698,6 +709,8 @@ def run_stage(dep, stage):
             else:
                 status = STATUS_DONE
             set_stage_status(dep_dir, stage, status)
+            if status == STATUS_DONE:
+                _after_stage_done(dep_dir, stage)
             _save_run_log(dep, stage, start_ts, log_lines, ok)
             _prev_status.pop(key, None)
             _live_done[key] = True
@@ -801,6 +814,8 @@ def stream_stage_logs(dep, stage):
                     capture_output=True, text=True).stdout.strip()
                 if state_now != '':
                     set_stage_status(dep_dir, stage, STATUS_DONE if ok else STATUS_FAILED)
+                    if ok:
+                        _after_stage_done(dep_dir, stage)
                 yield f"data: {json.dumps({'type': 'done', 'success': ok})}\n\n"
             except Exception as exc:
                 yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
@@ -850,6 +865,90 @@ def stream_stage_logs(dep, stage):
 
     return Response(_buffer_generate(), mimetype='text/event-stream',
                     headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
+
+
+# ── Stage 1c: Select Mission Data ─────────────────────────────────────────────
+_MISSION_STAGE           = 'select_mission_data'
+_NEEDS_MISSION_SELECTION = ('dat_to_profile_nc', 'dat_to_trajectory_nc', 'dat_to_trajectory_flight_nc')
+_RECONVERT_STAGES        = ('dbd_to_dat', 'dbd_to_dat_flight')
+
+
+def _after_stage_done(dep_dir, stage):
+    """Re-running Stage 1a/1b rewrites every DAT file, including ones Stage 1c had moved
+    out, so the selection has to be made again before Stage 2."""
+    if stage in _RECONVERT_STAGES:
+        if (load_state(dep_dir).get(_MISSION_STAGE) or {}).get('status') not in (None, STATUS_NOT_RUN):
+            set_stage_status(dep_dir, _MISSION_STAGE, STATUS_NOT_RUN)
+
+
+def _mission_paths(dep):
+    return (os.path.join(BASE_DIR, 'dat_files', dep),
+            os.path.join(BASE_DIR, 'gncutils_slocum_nc_output', dep))
+
+
+def _mission_proposal(dep, body):
+    """Build a proposal from the request body. Returns (proposal, scripts)."""
+    dat_root, _ = _mission_paths(dep)
+    records = mission_select.scan(dat_root)
+    if not records:
+        return None, []
+    script = body.get('script')
+    if script is None:
+        script = mission_select.default_script(records, dep)
+    try:
+        gap_days = float(body.get('gap_days', mission_select.DEFAULT_GAP_DAYS))
+    except (TypeError, ValueError):
+        gap_days = mission_select.DEFAULT_GAP_DAYS
+    include = [f for f in (body.get('include') or []) if isinstance(f, str)]
+    exclude = [f for f in (body.get('exclude') or []) if isinstance(f, str)]
+    if body.get('keep_all'):
+        include, exclude = [r['file'] for r in records], []
+    nxt = mission_select.next_deployment(dep, _find_deployments())
+    proposal = mission_select.propose(records, dep, script or None, next_deployment=nxt,
+                                      gap_days=gap_days, include=include, exclude=exclude)
+    proposal['keep_all'] = bool(body.get('keep_all'))
+    return proposal, mission_select.scripts_json(records)
+
+
+@app.route('/api/deployment/<dep>/mission-select/analyze', methods=['POST'])
+def mission_select_analyze(dep):
+    """Proposal only — nothing is moved. Body (all optional): script, gap_days,
+    include[], exclude[], keep_all. With no script, the od*.mi default is used."""
+    if not _valid_deployment_name(dep):
+        return jsonify({'error': 'Invalid deployment name'}), 400
+    body = request.get_json(silent=True) or {}
+    proposal, scripts = _mission_proposal(dep, body)
+    if proposal is None:
+        return jsonify({'error': f'No DAT files found for {dep} — run Stage 1a/1b first.'}), 409
+    dat_root, _ = _mission_paths(dep)
+    return jsonify({'ok': True, 'scripts': scripts, 'proposal': proposal,
+                    'last_applied': mission_select.load_manifest(dat_root)})
+
+
+@app.route('/api/deployment/<dep>/mission-select/apply', methods=['POST'])
+def mission_select_apply(dep):
+    """Recompute the proposal from the same inputs (never trusts a client file list) and
+    move files to match it. Marks Stage 1c done."""
+    if not _valid_deployment_name(dep):
+        return jsonify({'error': 'Invalid deployment name'}), 400
+    body = request.get_json(silent=True) or {}
+    with _lock:
+        running = [s for s in _NEEDS_MISSION_SELECTION + _RECONVERT_STAGES if (dep, s) in _procs]
+    if running:
+        return jsonify({'error': f'Wait for {", ".join(running)} to finish — it is using these files.'}), 409
+    proposal, _ = _mission_proposal(dep, body)
+    if proposal is None:
+        return jsonify({'error': f'No DAT files found for {dep} — run Stage 1a/1b first.'}), 409
+    dat_root, nc_root = _mission_paths(dep)
+    try:
+        moved = mission_select.apply(proposal, dat_root, nc_root)
+    except OSError as e:
+        set_stage_status(_dep_dir(dep), _MISSION_STAGE, STATUS_FAILED)
+        return jsonify({'error': f'Could not move files: {e}'}), 500
+    _dat_files_cache.pop(dep, None)
+    set_stage_status(_dep_dir(dep), _MISSION_STAGE, STATUS_DONE)
+    return jsonify({'ok': True, 'moved': moved, 'kept': proposal['kept'],
+                    'excluded': proposal['excluded']})
 
 
 # ── Pre-flight config apply ───────────────────────────────────────────────────
