@@ -411,6 +411,86 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(len([n for n in os.listdir(os.path.join(BASE, 'dat_files', self.dep, 'merged_data'))
                               if n.endswith('.dat')]), len(FILES_1324))
 
+    def _set_done(self, *stages):
+        for s in stages:
+            server.set_stage_status(self.dep_dir, s, 'done')
+
+    def _apply(self, body):
+        r = self.client.post(f'/api/deployment/{self.dep}/mission-select/apply', json=body)
+        self.assertEqual(r.status_code, 200, r.get_json())
+        return r.get_json()
+
+    def test_restoring_files_resets_stage2(self):
+        self._apply({'script': 'od5.mi'})                       # 5 files out
+        self._set_done('dat_to_profile_nc', 'dat_to_trajectory_nc', 'dat_to_trajectory_flight_nc', 'qc')
+        d = self._apply({'keep_all': True})                     # they come back
+        self.assertEqual(d['moved']['restored_by_folder'], {'merged_data': 5, 'flight_data': 5})
+        self.assertEqual(sorted(d['reset_stages']),
+                         ['dat_to_profile_nc', 'dat_to_trajectory_flight_nc', 'dat_to_trajectory_nc'])
+        self.assertEqual(len(d['reset_labels']), 3)
+        for s in ('dat_to_profile_nc', 'dat_to_trajectory_nc', 'dat_to_trajectory_flight_nc'):
+            self.assertEqual(self.status(s), 'not_run')
+        self.assertEqual(self.status('qc'), 'done')             # only the Stage 2 steps
+        self.assertEqual(self.status('select_mission_data'), 'done')
+
+    def test_excluding_only_does_not_reset_stage2(self):
+        self._set_done('dat_to_profile_nc', 'dat_to_trajectory_nc', 'dat_to_trajectory_flight_nc')
+        d = self._apply({'script': 'od5.mi'})
+        self.assertEqual(d['moved']['dat_excluded'], 10)
+        self.assertEqual(d['reset_stages'], [])
+        self.assertEqual(self.status('dat_to_profile_nc'), 'done')
+
+    def test_flight_only_restore_resets_only_2c(self):
+        shutil.rmtree(os.path.join(BASE, 'dat_files', self.dep, 'merged_data'))   # 1a not run yet
+        self._apply({'script': 'od5.mi'})
+        self._set_done('dat_to_trajectory_flight_nc')
+        d = self._apply({'keep_all': True})
+        self.assertEqual(d['reset_stages'], ['dat_to_trajectory_flight_nc'])
+
+    def test_restore_does_not_reset_stages_never_run(self):
+        self._apply({'script': 'od5.mi'})
+        d = self._apply({'keep_all': True})
+        self.assertEqual(d['reset_stages'], [])
+
+    def _qc_flag(self):
+        return self.client.get(f'/api/deployment/{self.dep}/state').get_json()['qc_flag']
+
+    def _qc_ran(self, when):
+        st = server.load_state(self.dep_dir)
+        st['qc'] = {'status': 'done', 'timestamp': when, 'started_at': when, 'finished_at': when}
+        sys.modules[server.load_state.__module__].save_state(self.dep_dir, st)
+
+    def test_qc_flag_when_selection_changes_after_qc(self):
+        self.assertIsNone(self._qc_flag())
+        self._apply({'script': 'od5.mi'})
+        self.assertIsNone(self._qc_flag())                      # QC never ran
+        self._qc_ran('2020-01-01T00:00:00')
+        self.assertTrue(self._qc_flag()['changed_at'])
+        self.assertEqual(self.status('qc'), 'done')             # flagged, not reset
+        self._apply({'script': 'od5.mi'})                       # nothing moves: flag must survive
+        self.assertTrue(self._qc_flag()['changed_at'])
+        self._qc_ran('2099-01-01T00:00:00')                     # QC re-run afterwards
+        self.assertIsNone(self._qc_flag())
+
+    def test_qc_flag_ignores_flight_only_changes(self):
+        shutil.rmtree(os.path.join(BASE, 'dat_files', self.dep, 'merged_data'))
+        self._qc_ran('2020-01-01T00:00:00')
+        self._apply({'script': 'od5.mi'})
+        self.assertIsNone(self._qc_flag())
+
+    def test_qc_flag_counts_leftover_profiles(self):
+        pdir = os.path.join(BASE, 'gncutils_slocum_nc_output', self.dep, 'profile')
+        out = os.path.join(self.dep_dir, 'data', 'out', 'nc', 'sci-profile', 'delayed')
+        for d in (pdir, out):
+            os.makedirs(d)
+            for n in ('uvi_01_20230712T142000Z_delayed.nc', 'uvi_01_20231001T000000Z_delayed.nc'):
+                open(os.path.join(d, n), 'w').close()
+        self._apply({'script': 'od5.mi'})
+        self._qc_ran('2099-01-01T00:00:00')                     # re-running does not clear it
+        self.assertEqual(self._qc_flag(), {'changed_at': None, 'leftover': 1})
+        os.remove(os.path.join(out, 'uvi_01_20230712T142000Z_delayed.nc'))
+        self.assertIsNone(self._qc_flag())
+
     def test_cannot_run_interactive_stage(self):
         r = self.client.post(f'/api/deployment/{self.dep}/run/select_mission_data')
         self.assertEqual(r.status_code, 400)

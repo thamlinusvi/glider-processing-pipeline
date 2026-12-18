@@ -136,7 +136,13 @@ flight tracks partly in parallel:
      `app/pipeline/mission_select.py`, tests `electron_app/python/tests/test_mission_select.py`.
      **Gates:** 2a/2b/2c return 409 until this stage is done ("Keep all files" for single-mission
      data); a successful 1a/1b re-run resets it to not_run (`_after_stage_done`), because
-     re-converting writes the excluded DATs back. Bench-test scripts / other glider names inside
+     re-converting writes the excluded DATs back; an Apply that moves DATs *back* resets the
+     Stage 2 steps reading that folder (merged → 2a/2b, flight → 2c) to not_run, since those files
+     have no NetCDFs yet (excluding needs no reset — the NetCDFs move out too). **Stage 4 is
+     flagged, not reset:** `mission_select.qc_flag` (returned as `qc_flag` by
+     `/api/deployment/<dep>/state`, shown on the QC card) warns when 1c moved merged DATs or
+     profile NetCDFs after QC started, and counts QC'd profiles left in `delayed/` from excluded
+     data — re-running Stage 4 never clears `delayed/`, so those must be removed by hand. Bench-test scripts / other glider names inside
      the window are flagged, never auto-dropped (`lastgasp`/`initial`/`autoexec` can run
      mid-mission).
 3. **`dat_to_profile_nc`** — profile NetCDF, used for QC (Docker).

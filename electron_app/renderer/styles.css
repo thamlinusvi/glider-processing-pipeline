@@ -3747,6 +3747,7 @@ button {
 .ms-msg          { font-size: 12px; padding: 7px 11px; border-radius: 5px; }
 .ms-msg--info    { background: #e8f4fd; border: 1px solid #b3d9f5; color: #31556f; }
 .ms-msg--ok      { background: #e8f5e9; border: 1px solid #a5d6a7; color: #2e7d32; }
+.ms-msg--warn    { background: #fff8e1; border: 1px solid #ffe08a; color: #8a5300; }
 .ms-msg--err     { background: #fdecea; border: 1px solid #f5c2c0; color: #b71c1c; }
 .ms-summary      { font-size: 12px; line-height: 1.6; background: #edf2f7; border: 1px solid #dde3ea; border-radius: 6px; padding: 9px 12px; }
 .ms-warn         { color: #8a5300; }

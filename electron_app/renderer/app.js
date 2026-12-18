@@ -751,6 +751,7 @@ async function renderPipeline () {
     const status     = stateEntry.status || 'not_run'
     body.appendChild(buildStageCard(sk, info, status, dep, stateEntry))
   }
+  refreshQcFlag(dep, ds)
 }
 
 async function _checkDockerBanner (banner) {
@@ -848,6 +849,22 @@ function _streamDockerWait (banner, btn, status) {
   }
 }
 
+// Stage 4 warning: Stage 1c changed the profile data after QC ran (see qc_flag in mission_select.py)
+async function refreshQcFlag (dep, ds = null) {
+  const el = document.getElementById('qc-mission-flag')
+  if (!el || el.dataset.dep !== dep) return
+  try { ds = ds || await loadDepState(dep) } catch { return }
+  const f = ds.qc_flag
+  el.innerHTML = ''
+  el.classList.toggle('hidden', !f)
+  if (!f) return
+  const parts = []
+  if (f.changed_at) parts.push(`Stage 1c changed the mission data on ${f.changed_at.replace('T', ' ')}, after this stage last ran. Re-run any Stage 2 steps marked NOT RUN, then Stage 4 and Stage 5.`)
+  if (f.leftover) parts.push(`${f.leftover} QC'd profile${f.leftover !== 1 ? 's' : ''} in the output folder came from data Stage 1c excluded. Re-running does not remove ${f.leftover !== 1 ? 'them' : 'it'} — remove from: ${ds.nc_dir}`)
+  el.appendChild(h('span', { class: 'stage-validation-icon' }, '⚠'))
+  el.appendChild(h('div', { class: 'stage-validation-text' }, ...parts.map(p => h('div', {}, p))))
+}
+
 function buildStageCard (sk, info, initialStatus, dep, stateEntry = {}) {
   const src = getStagePaths(sk, dep)
 
@@ -872,6 +889,10 @@ function buildStageCard (sk, info, initialStatus, dep, stateEntry = {}) {
   )
 
   const bodyEl = h('div', { class: 'stage-body' }, desc, paths)
+  if (sk === 'qc') {
+    bodyEl.appendChild(h('div', { id: 'qc-mission-flag', 'data-dep': dep,
+      class: 'stage-validation-banner stage-validation-banner--warn hidden' }))
+  }
 
   if (info.interactive) {
     // ── Interactive stage (Stage 1c) — reviewed and applied here, no subprocess ──
@@ -1235,8 +1256,21 @@ function buildMissionSelectPanel (dep, badge) {
       const done = `Applied: ${r.kept} kept, ${r.excluded} excluded. Moved out ${m.dat_excluded} DAT + ${m.nc_excluded} NetCDF; moved back ${m.dat_restored} DAT + ${m.nc_restored} NetCDF.`
       badge.className = `status-badge ${statusClass('done')}`
       badge.textContent = statusLabel('done')
+      // Stage 2 steps the server reset (files came back that have no NetCDFs yet)
+      for (const sk of (r.reset_stages || [])) {
+        const card = [...document.querySelectorAll('.stage-card')]
+          .find(c => c.querySelector('.stage-title')?.textContent === (state.stageInfo[sk] || {}).label)
+        const b = card && card.querySelector('.status-badge')
+        if (b) { b.className = `status-badge ${statusClass('not_run')}`; b.textContent = statusLabel('not_run') }
+        const run = card && [...card.querySelectorAll('button')].find(x => /Run Stage/.test(x.textContent))
+        if (run) run.textContent = '▶  Run Stage'
+      }
+      const resetNote = (r.reset_labels || []).length
+        ? `  ${m.dat_restored} DAT file${m.dat_restored !== 1 ? 's' : ''} came back without NetCDFs — re-run: ${r.reset_labels.join(', ')}.`
+        : ''
+      refreshQcFlag(dep)
       await analyze(keepAll ? { keep_all: true } : {})
-      showMsg(done, 'ok')
+      showMsg(done + resetNote, resetNote ? 'warn' : 'ok')
     } catch (e) { showMsg(e.message, 'err') }
     btnApply.disabled = btnAll.disabled = false
   }
@@ -1334,6 +1368,7 @@ function doRun (dep, sk, badge, btnRun, btnAbort, log, opts = {}, timingEl = nul
         el.badge.textContent = sk === 'preflight' && preflightResult && success
           ? 'REVIEW NEEDED' : statusLabel(success ? 'done' : 'failed')
         el.btnRun.textContent = '↺  Re-run Stage'
+        if (sk === 'qc') refreshQcFlag(dep)
 
         // Show preflight confirmation panel after a successful analysis
         if (sk === 'preflight' && success && preflightResult) {

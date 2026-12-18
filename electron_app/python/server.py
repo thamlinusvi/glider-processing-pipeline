@@ -349,7 +349,8 @@ def dep_state(dep):
     state    = load_state(dep_dir)
     nc_dir   = os.path.join(dep_dir, 'data', 'out', 'nc', 'sci-profile', 'delayed')
     nc_count = len(glob.glob(os.path.join(nc_dir, '*.nc'))) if os.path.isdir(nc_dir) else 0
-    return jsonify({'state': state, 'nc_count': nc_count, 'nc_dir': nc_dir})
+    return jsonify({'state': state, 'nc_count': nc_count, 'nc_dir': nc_dir,
+                    'qc_flag': mission_select.qc_flag(state.get('qc'), *_mission_paths(dep), nc_dir)})
 
 
 _INSTRUMENT_SUBDIRS = ('science_profile', 'science_trajectory', 'trajectory_flight')
@@ -871,6 +872,9 @@ def stream_stage_logs(dep, stage):
 _MISSION_STAGE           = 'select_mission_data'
 _NEEDS_MISSION_SELECTION = ('dat_to_profile_nc', 'dat_to_trajectory_nc', 'dat_to_trajectory_flight_nc')
 _RECONVERT_STAGES        = ('dbd_to_dat', 'dbd_to_dat_flight')
+# Stage 2 steps that read each DAT folder — reset when 1c moves files back into it.
+_STAGE2_BY_DAT_FOLDER    = {'merged_data': ('dat_to_profile_nc', 'dat_to_trajectory_nc'),
+                            'flight_data': ('dat_to_trajectory_flight_nc',)}
 
 
 def _after_stage_done(dep_dir, stage):
@@ -946,9 +950,20 @@ def mission_select_apply(dep):
         set_stage_status(_dep_dir(dep), _MISSION_STAGE, STATUS_FAILED)
         return jsonify({'error': f'Could not move files: {e}'}), 500
     _dat_files_cache.pop(dep, None)
-    set_stage_status(_dep_dir(dep), _MISSION_STAGE, STATUS_DONE)
+    dep_dir = _dep_dir(dep)
+    set_stage_status(dep_dir, _MISSION_STAGE, STATUS_DONE)
+    # Files moved back have no NetCDFs if Stage 2 already ran without them, so those Stage 2
+    # steps must run again. Excluding files needs no reset: their NetCDFs were moved out too.
+    reset = []
+    st = load_state(dep_dir)
+    for folder, n in moved['restored_by_folder'].items():
+        for s in (_STAGE2_BY_DAT_FOLDER.get(folder, ()) if n else ()):
+            if (st.get(s) or {}).get('status', STATUS_NOT_RUN) != STATUS_NOT_RUN and s not in reset:
+                set_stage_status(dep_dir, s, STATUS_NOT_RUN)
+                reset.append(s)
     return jsonify({'ok': True, 'moved': moved, 'kept': proposal['kept'],
-                    'excluded': proposal['excluded']})
+                    'excluded': proposal['excluded'], 'reset_stages': reset,
+                    'reset_labels': [STAGE_INFO[s]['label'] for s in reset]})
 
 
 # ── Pre-flight config apply ───────────────────────────────────────────────────

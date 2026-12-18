@@ -306,12 +306,20 @@ def apply(proposal, dat_root, nc_root):
     (matched by segment name) and nc_root/profile (matched by profile time outside the
     kept window). Writes dat_root/mission_selection.json. Returns move counts.
     """
-    moved = {'dat_excluded': 0, 'dat_restored': 0, 'nc_excluded': 0, 'nc_restored': 0}
+    moved = {'dat_excluded': 0, 'dat_restored': 0, 'nc_excluded': 0, 'nc_restored': 0,
+             # DAT files moved back per folder: they have no NetCDFs yet if Stage 2 ran while
+             # they were excluded, so the server resets that folder's Stage 2 steps.
+             'restored_by_folder': {f: 0 for f in DAT_FOLDERS}}
+    profile_changed = False      # merged_data DATs or profile NetCDFs moved (what Stage 4 uses)
 
     for f in proposal['files']:
         for folder in DAT_FOLDERS:
             if _place(os.path.join(dat_root, folder), f['file'], f['keep']):
                 moved['dat_restored' if f['keep'] else 'dat_excluded'] += 1
+                if folder == 'merged_data':
+                    profile_changed = True
+                if f['keep']:
+                    moved['restored_by_folder'][folder] += 1
         nc_name = os.path.splitext(f['file'])[0] + '.nc'
         for folder in TRAJ_NC_FOLDERS:
             d = os.path.join(nc_root, folder)
@@ -340,9 +348,12 @@ def apply(proposal, dat_root, nc_root):
             keep = lo is not None and t >= lo and (hi is None or t < hi)
             if _place(pdir, name, keep):
                 moved['nc_restored' if keep else 'nc_excluded'] += 1
+                profile_changed = True
 
-    manifest = dict(proposal, applied_at=datetime.datetime.now().isoformat(timespec='seconds'),
-                    moved=moved)
+    now = datetime.datetime.now().isoformat(timespec='seconds')
+    prev = load_manifest(dat_root) or {}
+    manifest = dict(proposal, applied_at=now, moved=moved,
+                    profile_data_changed_at=now if profile_changed else prev.get('profile_data_changed_at'))
     with open(os.path.join(dat_root, MANIFEST), 'w', encoding='utf-8') as fh:
         json.dump(manifest, fh, indent=2)
     return moved
@@ -357,6 +368,32 @@ def load_manifest(dat_root):
             return json.load(fh)
     except (OSError, ValueError):
         return None
+
+
+def qc_flag(qc_entry, dat_root, nc_root, qc_dir):
+    """
+    Is the Stage 4 output out of step with the Stage 1c selection? Read-only.
+      changed_at: when 1c last moved profile data, if that was after QC started, else None
+      leftover:   QC'd profiles in qc_dir whose source profile 1c has moved out. Re-running
+                  Stage 4 does not remove these: it only adds/overwrites files in qc_dir.
+    Returns None when there is nothing to flag.
+    """
+    qc_entry = qc_entry or {}
+    changed = (load_manifest(dat_root) or {}).get('profile_data_changed_at')
+    ran_at = qc_entry.get('started_at') or qc_entry.get('finished_at')
+    if qc_entry.get('status', 'not_run') == 'not_run' or not (changed and ran_at and changed > ran_at):
+        changed = None
+
+    def times(d):
+        # Matched by the timestamp in the name; main folder only (not subfolders).
+        if not os.path.isdir(d):
+            return []
+        return [m.group(1) for m in map(PROFILE_TS_RE.search, (n for n in os.listdir(d) if n.endswith('.nc'))) if m]
+
+    pdir = os.path.join(nc_root, PROFILE_NC)
+    out = set(times(os.path.join(pdir, SUBDIR))) - set(times(pdir))
+    leftover = sum(t in out for t in times(qc_dir)) if out else 0
+    return {'changed_at': changed, 'leftover': leftover} if changed or leftover else None
 
 
 def scripts_json(records):
